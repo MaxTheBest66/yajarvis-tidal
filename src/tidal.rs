@@ -915,20 +915,45 @@ impl TidalClient {
 
     pub async fn get_favorite_tracks(&self, limit: usize) -> Result<Vec<Track>, String> {
         let sess = self.refresh_if_needed(false).await?;
-        let v = self
-            .get_v1(
-                &format!("users/{}/favorites/tracks", sess.user_id),
-                &[("limit", limit.to_string())],
-            )
-            .await?;
-        Ok(v.get("items")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|row| parse_track(row.get("item").unwrap_or(row)))
-                    .collect()
-            })
-            .unwrap_or_default())
+        let target = limit.clamp(1, 500);
+        let page_size = target.min(100);
+        let mut all = Vec::new();
+        let mut seen = HashSet::new();
+        let mut offset = 0usize;
+        while all.len() < target {
+            let v = self
+                .get_v1(
+                    &format!("users/{}/favorites/tracks", sess.user_id),
+                    &[("limit", page_size.to_string()), ("offset", offset.to_string())],
+                )
+                .await?;
+            let total = v
+                .get("totalNumberOfItems")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let Some(items) = v.get("items").and_then(Value::as_array) else {
+                break;
+            };
+            if items.is_empty() {
+                break;
+            }
+            for row in items {
+                if let Some(tr) = parse_track(row.get("item").unwrap_or(row))
+                    && !tr.id.is_empty()
+                    && seen.insert(tr.id.clone())
+                {
+                    all.push(tr);
+                    if all.len() >= target {
+                        break;
+                    }
+                }
+            }
+            offset += items.len();
+            if items.len() < page_size || total.is_some_and(|t| offset >= t) {
+                break;
+            }
+        }
+        Ok(all)
     }
 
     pub async fn like_track(&self, track_id: &str, liked: bool) -> Result<(), String> {
@@ -1104,7 +1129,7 @@ impl TidalClient {
     pub async fn fetch_collection_tracks(&self, cid: &str) -> Result<(String, Vec<Track>), String> {
         let cid = cid.trim();
         if cid == "liked" {
-            let tracks = self.get_favorite_tracks(100).await?;
+            let tracks = self.get_favorite_tracks(500).await?;
             Ok(("Мне нравится".into(), tracks))
         } else if cid.starts_with("mix:") {
             self.get_mix_tracks(cid).await

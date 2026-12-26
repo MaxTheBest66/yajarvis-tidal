@@ -621,19 +621,21 @@ impl TidalPlugin {
                     return self.ok_reply(json!(tr), None);
                 }
 
-                // 2. Liked tracks
+                // 2. Liked tracks (always shuffled on voice/play even if host passes shuffle=false)
                 if resolver::is_liked_query(&q_no_shuf) {
-                    let tracks = self.tidal.get_favorite_tracks(100).await?;
+                    let tracks = self.tidal.get_favorite_tracks(500).await?;
                     if tracks.is_empty() {
                         return Err("В избранном Tidal пока нет треков".into());
                     }
+                    let count = tracks.len();
                     {
                         let mut st = self.state.lock().unwrap();
                         st.liked_ids = tracks.iter().map(|t| t.id.clone()).collect();
                     }
                     let tr = self
-                        .begin_batch(tracks, shuffle, false, None, true, false, None)
+                        .begin_batch(tracks, true, false, None, true, false, None)
                         .await?;
+                    eprintln!("tidal: liked batch count={count} shuffle=true first={}", tr.title);
                     return self.ok_reply(json!(tr), None);
                 }
 
@@ -718,25 +720,29 @@ impl TidalPlugin {
                 self.ok_reply(json!(played), None)
             }
             "play_liked" => {
-                let tracks = self.tidal.get_favorite_tracks(100).await?;
+                let tracks = self.tidal.get_favorite_tracks(500).await?;
                 if tracks.is_empty() {
                     return Err("В избранном Tidal нет треков".into());
                 }
+                let count = tracks.len();
                 {
                     let mut st = self.state.lock().unwrap();
                     st.liked_ids = tracks.iter().map(|t| t.id.clone()).collect();
                 }
+                let index = args["index"].as_u64().map(|n| n as usize);
+                let do_shuffle = index.is_none() || args["shuffle"].as_bool() == Some(true);
                 let played = self
                     .begin_batch(
                         tracks,
-                        args["shuffle"].as_bool() == Some(true),
+                        do_shuffle,
                         args["queue"].as_bool() == Some(true),
-                        args["index"].as_u64().map(|n| n as usize),
+                        index,
                         true,
                         false,
                         None,
                     )
                     .await?;
+                eprintln!("tidal: liked batch count={count} shuffle={do_shuffle} first={}", played.title);
                 self.ok_reply(json!(played), None)
             }
             "play_album" => {
@@ -774,6 +780,9 @@ impl TidalPlugin {
                     if cid == "liked" {
                         let mut st = self.state.lock().unwrap();
                         st.liked_ids = tracks.iter().map(|t| t.id.clone()).collect();
+                        if index.is_none() {
+                            shuffle = true;
+                        }
                     }
                     let played = self
                         .begin_batch(tracks, shuffle, queue_only, index, true, cid.starts_with("mix:"), None)
