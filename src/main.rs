@@ -1340,6 +1340,12 @@ impl Plugin for Wrapper {
                     }
                     Ok(Value::Null)
                 }
+                "event" => {
+                    if let Some(ev) = params.get("type").and_then(Value::as_str) {
+                        plugin.audio.on_dialog_event(ev);
+                    }
+                    Ok(Value::Null)
+                }
                 "tool" => plugin.handle_tool(params).await,
                 "panel.action" => plugin.handle_panel_action(params).await,
                 "command" => {

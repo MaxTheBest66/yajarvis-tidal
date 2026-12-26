@@ -969,6 +969,8 @@ pub struct AudioPlayer {
     gain: Arc<AtomicU32>,
     pos_ms: Arc<AtomicU64>,
     generation: AtomicU64,
+    in_dialog: Arc<AtomicBool>,
+    dialog_notify: Arc<Notify>,
     active: tokio::sync::Mutex<Option<ActiveJob>>,
     /// Lock-free mirror for synchronous `Plugin::stop()` shutdown hook.
     sync_cancel: Mutex<Option<(CancelToken, Arc<AtomicU32>)>>,
@@ -980,8 +982,24 @@ impl AudioPlayer {
             gain: Arc::new(AtomicU32::new(0.475f32.to_bits())),
             pos_ms: Arc::new(AtomicU64::new(0)),
             generation: AtomicU64::new(0),
+            in_dialog: Arc::new(AtomicBool::new(false)),
+            dialog_notify: Arc::new(Notify::new()),
             active: tokio::sync::Mutex::new(None),
             sync_cancel: Mutex::new(None),
+        }
+    }
+
+    /// Tracks YaJarvis dialog lifecycle (`events` permission) so music waits for assistant speech to finish.
+    pub fn on_dialog_event(&self, event_type: &str) {
+        match event_type {
+            "dialog.listening" | "dialog.thinking" | "dialog.speaking_start" => {
+                self.in_dialog.store(true, Ordering::Release);
+            }
+            "dialog.ended" => {
+                self.in_dialog.store(false, Ordering::Release);
+                self.dialog_notify.notify_waiters();
+            }
+            _ => {}
         }
     }
 
@@ -1088,6 +1106,8 @@ impl AudioPlayer {
         let aplay_pid = Arc::new(AtomicU32::new(0));
         let gain = self.gain.clone();
         let pos_ms = self.pos_ms.clone();
+        let in_dialog = self.in_dialog.clone();
+        let dialog_notify = self.dialog_notify.clone();
         let cancel_bg = cancel.clone();
         let pid_bg = aplay_pid.clone();
 
@@ -1230,6 +1250,63 @@ impl AudioPlayer {
                     None => {
                         producer_eof = true;
                         break;
+                    }
+                }
+            }
+
+            // 3b. If triggered during a voice dialog, hold audio output (track is already prebuffered in RAM)
+            // until the assistant finishes speaking (`dialog.ended`), up to a 5s safety cap for keep_talking.
+            if !cancel_bg.is_cancelled() {
+                let mut dialog_now = in_dialog.load(Ordering::Acquire);
+                if !dialog_now {
+                    if let Ok(Value::Bool(true)) = host
+                        .call("dialog.active", Value::Null, Duration::from_millis(200))
+                        .await
+                    {
+                        in_dialog.store(true, Ordering::Release);
+                        dialog_now = true;
+                    }
+                }
+                if dialog_now {
+                    eprintln!("tidal: waiting for assistant speech to finish before opening ALSA");
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    loop {
+                        if cancel_bg.is_cancelled() || Instant::now() >= deadline {
+                            break;
+                        }
+                        if !in_dialog.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let step = deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(250));
+                        let fut = dialog_notify.notified();
+                        tokio::pin!(fut);
+                        fut.as_mut().enable();
+                        if !in_dialog.load(Ordering::Acquire) {
+                            break;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = cancel_bg.cancelled() => break,
+                            _ = fut => {
+                                let _ = tokio::select! {
+                                    biased;
+                                    _ = cancel_bg.cancelled() => {},
+                                    _ = tokio::time::sleep(Duration::from_millis(40)) => {},
+                                };
+                                break;
+                            }
+                            _ = tokio::time::sleep(step) => {
+                                if let Ok(Value::Bool(false)) = host
+                                    .call("dialog.active", Value::Null, Duration::from_millis(150))
+                                    .await
+                                {
+                                    in_dialog.store(false, Ordering::Release);
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }

@@ -1,7 +1,7 @@
 {
   "id": "tidal",
   "name": "Tidal",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "Автономный музыкальный плагин Tidal на Rust: прямой Lossless FLAC и AAC-стриминг прямо на колонке без внешнего сервера.",
   "author": "MaxTheBest66",
   "homepage": "https://github.com/MaxTheBest66/yajarvis-tidal",
@@ -13,12 +13,15 @@
   "icon": "music",
   "provides": [
     "music",
-    "tools"
+    "tools",
+    "events"
   ],
   "permissions": [
     "music.pcm",
     "tools",
-    "commands"
+    "commands",
+    "events",
+    "dialog"
   ],
   "min_core": "0.11.3",
   "settings": [
