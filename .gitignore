@@ -1,0 +1,6 @@
+/target
+/dist
+*.zip
+.tmp_*
+session.json
+history.json
