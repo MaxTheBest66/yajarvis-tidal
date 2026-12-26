@@ -27,6 +27,7 @@ struct PlayerState {
     pos: f64,
     dur: f64,
     generation: u64,
+    consecutive_errors: u8,
     error: String,
     queue: VecDeque<Track>,
     related: VecDeque<Track>,
@@ -51,6 +52,7 @@ impl Default for PlayerState {
             pos: 0.0,
             dur: 0.0,
             generation: 0,
+            consecutive_errors: 0,
             error: String::new(),
             queue: VecDeque::new(),
             related: VecDeque::new(),
@@ -218,12 +220,13 @@ impl TidalPlugin {
         });
     }
 
-    fn halt(self: &Arc<Self>, pause_only: bool) {
-        let new_gen = self.audio.stop();
+    async fn halt(self: &Arc<Self>, pause_only: bool) {
+        let cur_pos = self.audio.pos_sec();
+        let new_gen = self.audio.stop_and_wait().await;
         let mut st = self.state.lock().unwrap();
         st.generation = new_gen;
         if pause_only && !st.track.id.is_empty() {
-            st.pos = self.audio.pos_sec().max(st.pos);
+            st.pos = cur_pos.max(st.pos);
             st.phase = Phase::Paused;
         } else {
             st.phase = Phase::Idle;
@@ -232,9 +235,25 @@ impl TidalPlugin {
         }
     }
 
-    fn start_track(self: &Arc<Self>, tr: Track, start_sec: f64) -> Track {
+    fn halt_sync(self: &Arc<Self>) {
+        let new_gen = self.audio.stop_sync();
+        let mut st = self.state.lock().unwrap();
+        st.generation = new_gen;
+        st.phase = Phase::Idle;
+        st.pos = 0.0;
+        st.dur = 0.0;
+    }
+
+    fn start_track<'a>(
+        self: &'a Arc<Self>,
+        tr: Track,
+        start_sec: f64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Track> + Send + 'a>> {
+        Box::pin(async move {
+        let gen_id = self.audio.stop_and_wait().await;
         let quality = {
             let mut st = self.state.lock().unwrap();
+            st.generation = gen_id;
             st.error.clear();
             st.track = tr.clone();
             st.pos = start_sec.max(0.0);
@@ -251,6 +270,7 @@ impl TidalPlugin {
                 if st.generation != gen_id || !st.is_playing() {
                     None
                 } else {
+                    st.consecutive_errors = 0;
                     st.phase = Phase::Playing;
                     st.pos = pos_sec;
                     Some(st.remote_state(None))
@@ -290,14 +310,16 @@ impl TidalPlugin {
                     }
                     PlaybackDone::Error(err) => {
                         eprintln!("tidal playback error: {err}");
-                        {
+                        let should_advance = {
                             let mut st = me.state.lock().unwrap();
                             if st.generation != gen_id {
                                 return;
                             }
                             st.error = err;
-                        }
-                        if me.advance_next(false).await.is_err() {
+                            st.consecutive_errors = st.consecutive_errors.saturating_add(1);
+                            st.consecutive_errors < 3
+                        };
+                        if !should_advance || me.advance_next(false).await.is_err() {
                             let mut st = me.state.lock().unwrap();
                             if st.generation == gen_id {
                                 st.phase = Phase::Idle;
@@ -310,22 +332,21 @@ impl TidalPlugin {
             });
         });
 
-        let gen_id = self.audio.play(
-            self.tidal.clone(),
-            self.host.clone(),
-            tr.clone(),
-            quality,
-            start_sec,
-            on_progress,
-            on_done,
-        );
-        {
-            let mut st = self.state.lock().unwrap();
-            st.generation = gen_id;
-            st.phase = Phase::Playing;
-        }
+        self.audio
+            .start_with_gen(
+                gen_id,
+                self.tidal.clone(),
+                self.host.clone(),
+                tr.clone(),
+                quality,
+                start_sec,
+                on_progress,
+                on_done,
+            )
+            .await;
         self.push_state();
         tr
+        })
     }
 
     async fn fetch_radio_for(self: &Arc<Self>, track_id: &str) {
@@ -377,7 +398,8 @@ impl TidalPlugin {
             };
             if need_start {
                 let first = self.state.lock().unwrap().queue.pop_front().unwrap();
-                return Ok(self.start_track(first, 0.0));
+                self.state.lock().unwrap().consecutive_errors = 0;
+                return Ok(self.start_track(first, 0.0).await);
             }
             return Ok(self.state.lock().unwrap().track.clone());
         }
@@ -396,6 +418,7 @@ impl TidalPlugin {
             st.played = tracks[..start_idx].to_vec();
             st.queue = tracks[start_idx + 1..].iter().cloned().collect();
             st.related.clear();
+            st.consecutive_errors = 0;
             st.playlist = playlist;
             st.wave_mode = wave;
             if let Some(r) = radio_override {
@@ -404,7 +427,7 @@ impl TidalPlugin {
             st.queue.is_empty() && (st.radio || st.wave_mode)
         };
 
-        let played = self.start_track(first, 0.0);
+        let played = self.start_track(first, 0.0).await;
         if need_radio {
             let me = self.clone();
             let tid = played.id.clone();
@@ -417,11 +440,14 @@ impl TidalPlugin {
 
     async fn advance_next(self: &Arc<Self>, manual: bool) -> Result<Option<Track>, String> {
         let (repeat_one, cur_tr) = {
-            let st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap();
+            if manual {
+                st.consecutive_errors = 0;
+            }
             (st.is_repeat, st.track.clone())
         };
         if !manual && repeat_one && !cur_tr.id.is_empty() {
-            return Ok(Some(self.start_track(cur_tr, 0.0)));
+            return Ok(Some(self.start_track(cur_tr, 0.0).await));
         }
 
         let next_from_queue = {
@@ -449,7 +475,7 @@ impl TidalPlugin {
         };
 
         if let Some((nxt, fetch_rad)) = next_from_queue {
-            let tr = self.start_track(nxt, 0.0);
+            let tr = self.start_track(nxt, 0.0).await;
             if fetch_rad {
                 let me = self.clone();
                 let tid = tr.id.clone();
@@ -475,7 +501,7 @@ impl TidalPlugin {
                 (nxt, low)
             };
             if let (Some(nxt), low) = next_rel {
-                let tr = self.start_track(nxt, 0.0);
+                let tr = self.start_track(nxt, 0.0).await;
                 if low {
                     let me = self.clone();
                     let tid = tr.id.clone();
@@ -487,7 +513,7 @@ impl TidalPlugin {
             }
         }
 
-        self.halt(false);
+        self.halt(false).await;
         self.push_state();
         Ok(None)
     }
@@ -802,29 +828,31 @@ impl TidalPlugin {
                 if active {
                     self.state.lock().unwrap().queue.push_back(tr.clone());
                 } else {
-                    self.start_track(tr.clone(), 0.0);
+                    self.state.lock().unwrap().consecutive_errors = 0;
+                    self.start_track(tr.clone(), 0.0).await;
                 }
                 self.ok_reply(json!(tr), None)
             }
             "pause" => {
                 let playing = self.state.lock().unwrap().is_playing();
                 if playing {
-                    self.halt(true);
+                    self.halt(true).await;
                 }
                 let st = self.state.lock().unwrap().remote_state(Some(true));
                 Ok(json!({ "state": st, "value": st }))
             }
             "resume" => {
                 let resume_tr = {
-                    let st = self.state.lock().unwrap();
+                    let mut st = self.state.lock().unwrap();
                     if st.phase == Phase::Paused && !st.track.id.is_empty() {
+                        st.consecutive_errors = 0;
                         Some((st.track.clone(), st.pos))
                     } else {
                         None
                     }
                 };
                 if let Some((tr, pos)) = resume_tr {
-                    let played = self.start_track(tr, pos);
+                    let played = self.start_track(tr, pos).await;
                     return self.ok_reply(json!(played), None);
                 }
                 let st = self.state.lock().unwrap().remote_state(None);
@@ -832,7 +860,8 @@ impl TidalPlugin {
             }
             "resume_saved" => {
                 let saved = {
-                    let st = self.state.lock().unwrap();
+                    let mut st = self.state.lock().unwrap();
+                    st.consecutive_errors = 0;
                     if !st.track.id.is_empty() {
                         Some((st.track.clone(), st.pos))
                     } else {
@@ -840,14 +869,14 @@ impl TidalPlugin {
                     }
                 };
                 if let Some((tr, pos)) = saved {
-                    let played = self.start_track(tr, pos);
+                    let played = self.start_track(tr, pos).await;
                     return self.ok_reply(json!(played), None);
                 }
                 let (tr, _) = self.start_autoplay().await?;
                 self.ok_reply(json!(tr), None)
             }
             "stop" => {
-                self.halt(false);
+                self.halt(false).await;
                 let st = self.state.lock().unwrap().remote_state(Some(true));
                 Ok(json!({ "state": st, "value": st }))
             }
@@ -861,6 +890,7 @@ impl TidalPlugin {
             "prev" => {
                 let prev = {
                     let mut st = self.state.lock().unwrap();
+                    st.consecutive_errors = 0;
                     if let Some(p) = st.prev_stack.pop() {
                         Some(p)
                     } else if st.is_active() && !st.track.id.is_empty() {
@@ -870,17 +900,18 @@ impl TidalPlugin {
                     }
                 };
                 let tr = prev.ok_or("Нет предыдущего трека")?;
-                let played = self.start_track(tr, 0.0);
+                let played = self.start_track(tr, 0.0).await;
                 self.ok_reply(json!(played), None)
             }
             "seek" => {
                 let delta = args["delta"].as_f64().unwrap_or(0.0);
                 let abs = args["abs"].as_bool() == Some(true);
                 let (tr, target) = {
-                    let st = self.state.lock().unwrap();
+                    let mut st = self.state.lock().unwrap();
                     if !st.is_active() || st.track.id.is_empty() {
                         return Err("Сейчас ничего не играет".into());
                     }
+                    st.consecutive_errors = 0;
                     let dur = if st.dur > 0.0 { st.dur } else { st.track.duration };
                     let mut t = if abs { delta } else { st.pos + delta };
                     if t < 0.0 {
@@ -891,7 +922,7 @@ impl TidalPlugin {
                     }
                     (st.track.clone(), t)
                 };
-                let played = self.start_track(tr, target);
+                let played = self.start_track(tr, target).await;
                 self.ok_reply(json!(played), None)
             }
             "like" => {
@@ -1080,7 +1111,7 @@ impl TidalPlugin {
                         }
                         tr
                     };
-                    let played = self.start_track(tr, 0.0);
+                    let played = self.start_track(tr, 0.0).await;
                     return self.ok_reply(json!(played), None);
                 }
 
@@ -1189,7 +1220,7 @@ impl TidalPlugin {
                 Ok(json!({ "message": format!("Включил «{title}»: {who}{}", tr.title) }))
             }
             "logout" => {
-                self.halt(false);
+                self.halt(false).await;
                 self.tidal.logout();
                 Ok(json!({ "message": "Выход из Tidal выполнен, токен удалён с колонки." }))
             }
@@ -1294,7 +1325,7 @@ impl Plugin for Wrapper {
     }
 
     fn stop(&self) {
-        self.0.halt(false);
+        self.0.halt_sync();
     }
 
     fn request(&self, method: &str, params: Value) -> Response<'_> {
@@ -1329,7 +1360,7 @@ impl Plugin for Wrapper {
                     Ok(Value::Null)
                 }
                 "uninstall" => {
-                    plugin.halt(false);
+                    plugin.halt(false).await;
                     plugin.tidal.logout();
                     Ok(Value::Null)
                 }

@@ -4,9 +4,9 @@ use futures_util::StreamExt;
 use jarvis_plugin_sdk::{Value, json, process::HostLink};
 use reqwest::Client;
 use std::{
-    io::{self, Cursor, Read, Seek, SeekFrom, Write},
+    io::{self, Cursor, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::Stdio,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -23,12 +23,62 @@ use symphonia::core::{
     probe::Hint,
     units::Time,
 };
+use tokio::{
+    io::AsyncWriteExt,
+    process::{Child, ChildStdin, Command},
+    sync::{Notify, mpsc},
+};
 
 const TARGET_RATE: u32 = 48_000;
-const CHUNK_FRAMES: usize = 4800; // 100 ms @ 48 kHz = 19,200 bytes = 25,600 base64 chars (< 30,720 limit)
-const CHUNK_BYTES: usize = CHUNK_FRAMES * 4;
-const FADE_IN_FRAMES: u64 = 4800; // 100 ms gentle fade-in
+/// 80 ms @ 48 kHz = 4 exact ALSA periods (960 frames) = 15,360 bytes = 20,480 base64 chars (< 30,720 limit).
+const CHUNK_FRAMES: usize = 3840;
+const CHUNK_SAMPLES: usize = CHUNK_FRAMES * 2;
+const BYTES_PER_SEC: f64 = (TARGET_RATE as usize * 4) as f64;
+/// 20 chunks * 80 ms = 1.6 s decoded jitter buffer (~614 KB max RAM).
+const PCM_CHANNEL_CAP: usize = 20;
+const PREBUFFER_CHUNKS: usize = 3;
+/// Keep ALSA pipe comfortably ahead without overflowing the 64 KB pipe buffer.
+const LEAD: Duration = Duration::from_millis(320);
+const FADE_IN_FRAMES: u64 = 3840; // 80 ms gentle sine fade-in
+const HEADER_CACHE_MAX: usize = 64 * 1024;
 const DEFAULT_PATH: &str = "/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+#[derive(Clone)]
+struct CancelToken {
+    flag: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl CancelToken {
+    fn new() -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    fn cancel(&self) {
+        self.flag.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let fut = self.notify.notified();
+        tokio::pin!(fut);
+        fut.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        fut.await;
+    }
+}
 
 /// Streaming linear resampler from `src_rate` to 48 kHz stereo.
 struct Resampler {
@@ -114,22 +164,24 @@ impl Resampler {
 
 type ByteStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<bytes::Bytes>> + Send>>;
 
-/// Low-RAM seekable HTTP MediaSource for symphonia (uses HTTP Range requests, ~64 KB buffer).
+/// Low-RAM seekable HTTP MediaSource for symphonia with instant cancellation,
+/// 64 KB header cache (avoids extra HTTPS reconnects during MP4/FLAC probing), and 3x retry.
 struct HttpSeekableSource {
     rt: tokio::runtime::Handle,
     client: Client,
     url: String,
-    cancel: Arc<AtomicBool>,
+    cancel: CancelToken,
     pos: u64,
     total_len: Option<u64>,
     seekable: bool,
     stream: Mutex<Option<ByteStream>>,
     buf: Vec<u8>,
     buf_pos: usize,
+    head_cache: Vec<u8>,
 }
 
 impl HttpSeekableSource {
-    fn open(rt: tokio::runtime::Handle, client: Client, url: String, cancel: Arc<AtomicBool>) -> io::Result<Self> {
+    fn open(rt: tokio::runtime::Handle, client: Client, url: String, cancel: CancelToken) -> io::Result<Self> {
         let mut src = Self {
             rt,
             client,
@@ -141,116 +193,160 @@ impl HttpSeekableSource {
             stream: Mutex::new(None),
             buf: Vec::new(),
             buf_pos: 0,
+            head_cache: Vec::new(),
         };
         src.connect_at(0)?;
         Ok(src)
     }
 
     fn connect_at(&mut self, offset: u64) -> io::Result<()> {
-        if self.cancel.load(Ordering::Relaxed) {
+        if self.cancel.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
         *self.stream.lock().unwrap() = None;
         self.buf.clear();
         self.buf_pos = 0;
 
-        let client = self.client.clone();
-        let url = self.url.clone();
-        let resp = self
-            .rt
-            .block_on(async move {
-                let mut req = client.get(&url);
-                if offset > 0 {
-                    req = req.header("Range", format!("bytes={offset}-"));
-                } else {
-                    req = req.header("Range", "bytes=0-");
+        let mut last_err = io::Error::other("HTTP stream open failed");
+        for attempt in 0..3u8 {
+            if self.cancel.is_cancelled() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
+            if attempt > 0 {
+                let backoff = Duration::from_millis(250 * (1 << (attempt - 1)));
+                let cancelled = self.rt.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = self.cancel.cancelled() => true,
+                        _ = tokio::time::sleep(backoff) => false,
+                    }
+                });
+                if cancelled {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
                 }
-                req.send().await
-            })
-            .map_err(|e| io::Error::other(format!("HTTP stream: {e}")))?;
-
-        let status = resp.status().as_u16();
-        if status != 200 && status != 206 {
-            return Err(io::Error::other(format!("HTTP stream status {status}")));
-        }
-
-        if status == 206 {
-            self.seekable = true;
-            if let Some(cr) = resp.headers().get("content-range").and_then(|v| v.to_str().ok())
-                && let Some((_, total_s)) = cr.rsplit_once('/')
-                && let Ok(total) = total_s.trim().parse::<u64>()
-            {
-                self.total_len = Some(total);
             }
-        } else {
-            let accept_ranges = resp
-                .headers()
-                .get("accept-ranges")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.to_lowercase().contains("bytes"));
-            if accept_ranges {
+
+            let client = self.client.clone();
+            let url = self.url.clone();
+            let cancel = self.cancel.clone();
+            let res = self.rt.block_on(async move {
+                let req = client.get(&url).header("Range", format!("bytes={offset}-"));
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")),
+                    r = req.send() => r.map_err(|e| io::Error::other(format!("HTTP stream: {e}"))),
+                }
+            });
+
+            let resp = match res {
+                Ok(r) => r,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+                Err(e) => {
+                    last_err = e;
+                    continue;
+                }
+            };
+
+            let status = resp.status().as_u16();
+            if status != 200 && status != 206 {
+                last_err = io::Error::other(format!("HTTP stream status {status}"));
+                if status >= 500 {
+                    continue;
+                }
+                return Err(last_err);
+            }
+
+            if status == 206 {
                 self.seekable = true;
+                if let Some(cr) = resp.headers().get("content-range").and_then(|v| v.to_str().ok())
+                    && let Some((_, total_s)) = cr.rsplit_once('/')
+                    && let Ok(total) = total_s.trim().parse::<u64>()
+                {
+                    self.total_len = Some(total);
+                }
+            } else {
+                let accept_ranges = resp
+                    .headers()
+                    .get("accept-ranges")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.to_lowercase().contains("bytes"));
+                if accept_ranges {
+                    self.seekable = true;
+                }
+                if offset == 0
+                    && let Some(cl) = resp.content_length()
+                {
+                    self.total_len = Some(cl);
+                }
             }
-            if offset == 0
-                && let Some(cl) = resp.content_length()
-            {
-                self.total_len = Some(cl);
-            }
-        }
 
-        self.pos = offset;
-        *self.stream.lock().unwrap() = Some(Box::pin(resp.bytes_stream()));
-        Ok(())
+            self.pos = offset;
+            *self.stream.lock().unwrap() = Some(Box::pin(resp.bytes_stream()));
+            return Ok(());
+        }
+        Err(last_err)
+    }
+
+    fn pull_chunk(&mut self) -> io::Result<Option<bytes::Bytes>> {
+        let cancel = self.cancel.clone();
+        let mut g = self.stream.lock().unwrap();
+        let Some(stream) = g.as_mut() else {
+            return Ok(None);
+        };
+        self.rt.block_on(async {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")),
+                item = stream.next() => match item {
+                    Some(Ok(b)) => Ok(Some(b)),
+                    Some(Err(e)) => Err(io::Error::other(format!("HTTP read: {e}"))),
+                    None => Ok(None),
+                }
+            }
+        })
     }
 
     fn fill_buf(&mut self) -> io::Result<bool> {
         if self.buf_pos < self.buf.len() {
             return Ok(true);
         }
-        if self.cancel.load(Ordering::Relaxed) {
+        if self.cancel.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
         if self.stream.lock().unwrap().is_none() {
             self.connect_at(self.pos)?;
         }
-        let next = {
-            let mut g = self.stream.lock().unwrap();
-            let Some(stream) = g.as_mut() else {
-                return Ok(false);
-            };
-            self.rt.block_on(async { stream.next().await })
-        };
-        match next {
-            Some(Ok(chunk)) => {
-                if chunk.is_empty() {
-                    return self.fill_buf();
-                }
-                self.buf.clear();
-                self.buf.extend_from_slice(&chunk);
-                self.buf_pos = 0;
-                Ok(true)
-            }
-            Some(Err(e)) => {
-                if self.seekable && !self.cancel.load(Ordering::Relaxed) {
-                    let cur = self.pos;
-                    self.connect_at(cur)?;
-                    let retry = {
-                        let mut g = self.stream.lock().unwrap();
-                        let Some(stream2) = g.as_mut() else {
-                            return Ok(false);
-                        };
-                        self.rt.block_on(async { stream2.next().await })
-                    };
-                    if let Some(Ok(chunk)) = retry {
-                        self.buf.clear();
-                        self.buf.extend_from_slice(&chunk);
-                        self.buf_pos = 0;
-                        return Ok(!self.buf.is_empty());
+
+        let mut retries = 0u8;
+        loop {
+            match self.pull_chunk() {
+                Ok(Some(chunk)) => {
+                    if chunk.is_empty() {
+                        continue;
                     }
+                    // Capture first HEADER_CACHE_MAX bytes when reading contiguously from 0
+                    if self.pos == self.head_cache.len() as u64 && self.head_cache.len() < HEADER_CACHE_MAX {
+                        let take = (HEADER_CACHE_MAX - self.head_cache.len()).min(chunk.len());
+                        self.head_cache.extend_from_slice(&chunk[..take]);
+                    }
+                    self.buf.clear();
+                    self.buf.extend_from_slice(&chunk);
+                    self.buf_pos = 0;
+                    return Ok(true);
                 }
-                Err(io::Error::other(format!("HTTP read: {e}")))
+                Ok(None) => return Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+                Err(e) => {
+                    if self.seekable && retries < 3 && !self.cancel.is_cancelled() {
+                        retries += 1;
+                        eprintln!("tidal: HTTP stream retry {retries}/3 at byte {}: {e}", self.pos);
+                        let cur = self.pos;
+                        self.connect_at(cur)?;
+                        continue;
+                    }
+                    return Err(e);
+                }
             }
-            None => Ok(false),
         }
     }
 }
@@ -259,6 +355,21 @@ impl Read for HttpSeekableSource {
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
         if dst.is_empty() {
             return Ok(0);
+        }
+        if self.cancel.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        // Serve directly from in-memory header cache when seeking back into file header (ftyp/moov/flac)
+        if self.stream.lock().unwrap().is_none()
+            && self.buf_pos >= self.buf.len()
+            && (self.pos as usize) < self.head_cache.len()
+        {
+            let start = self.pos as usize;
+            let avail = self.head_cache.len() - start;
+            let n = avail.min(dst.len());
+            dst[..n].copy_from_slice(&self.head_cache[start..start + n]);
+            self.pos += n as u64;
+            return Ok(n);
         }
         if !self.fill_buf()? {
             return Ok(0);
@@ -291,7 +402,7 @@ impl Seek for HttpSeekableSource {
         if new_pos == self.pos {
             return Ok(self.pos);
         }
-        // Small forward skip within current buffer or <= 32 KB: avoid HTTP reconnect
+        // Backward or forward seek inside current buffer?
         if new_pos > self.pos {
             let delta = (new_pos - self.pos) as usize;
             let buf_rem = self.buf.len().saturating_sub(self.buf_pos);
@@ -313,11 +424,18 @@ impl Seek for HttpSeekableSource {
                 }
                 return Ok(self.pos);
             }
+        } else {
+            let back = (self.pos - new_pos) as usize;
+            if back <= self.buf_pos {
+                self.buf_pos -= back;
+                self.pos = new_pos;
+                return Ok(self.pos);
+            }
         }
-        if !self.seekable {
+        if !self.seekable && (new_pos as usize) >= self.head_cache.len() {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "stream not seekable"));
         }
-        // Lazy reconnect on next read()
+        // Lazy reconnect on next read() (or served from head_cache if < HEADER_CACHE_MAX)
         *self.stream.lock().unwrap() = None;
         self.buf.clear();
         self.buf_pos = 0;
@@ -351,41 +469,110 @@ fn downmix_mono(stereo: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+#[cfg(unix)]
+fn send_signal(pid: u32, sig: libc::c_int) {
+    if pid > 1 {
+        unsafe {
+            libc::kill(pid as libc::pid_t, sig);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+/// Async ALSA `aplay` / `mini1-pcm` handle with clean `SIGINT` shutdown so ALSA `dmix`
+/// always executes `snd_pcm_dmix_close()` and never gets wedged in `state: PREPARED`.
 struct AplayHandle {
     child: Option<Child>,
+    stdin: Option<ChildStdin>,
     shared_pid: Arc<AtomicU32>,
     device: Option<String>,
     use_mono: bool,
     mono_buf: Vec<u8>,
+    cancel: CancelToken,
 }
 
 impl AplayHandle {
-    fn new(shared_pid: Arc<AtomicU32>) -> Self {
+    fn new(shared_pid: Arc<AtomicU32>, cancel: CancelToken) -> Self {
         Self {
             child: None,
+            stdin: None,
             shared_pid,
             device: None,
             use_mono: false,
             mono_buf: Vec::new(),
+            cancel,
         }
     }
 
-    fn close(&mut self) {
+    /// Cleanly terminates `aplay`:
+    /// - `interrupt = false` (EOF): closes stdin and waits up to 1.5s for drain.
+    /// - `interrupt = true` (stop/pause/next/error): closes stdin, sends `SIGINT` so `aplay`
+    ///   cleanly runs `snd_pcm_close()` and releases ALSA `dmix`, waits up to 500ms,
+    ///   escalating to `SIGTERM` -> `SIGKILL` only if truly unresponsive.
+    async fn close_graceful(&mut self, interrupt: bool) {
+        drop(self.stdin.take());
+        let Some(mut child) = self.child.take() else {
+            self.shared_pid.store(0, Ordering::SeqCst);
+            return;
+        };
+        let pid = child.id().unwrap_or(0);
+
+        if !interrupt {
+            let drained = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => false,
+                res = tokio::time::timeout(Duration::from_millis(1500), child.wait()) => res.is_ok(),
+            };
+            if drained {
+                self.shared_pid.store(0, Ordering::SeqCst);
+                return;
+            }
+        }
+
+        #[cfg(unix)]
+        if pid > 1 {
+            send_signal(pid, libc::SIGINT);
+        }
+        if tokio::time::timeout(Duration::from_millis(500), child.wait())
+            .await
+            .is_err()
+        {
+            #[cfg(unix)]
+            if pid > 1 {
+                send_signal(pid, libc::SIGTERM);
+            }
+            if tokio::time::timeout(Duration::from_millis(200), child.wait())
+                .await
+                .is_err()
+            {
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+            }
+        }
         self.shared_pid.store(0, Ordering::SeqCst);
-        if let Some(mut c) = self.child.take() {
-            let _ = c.stdin.take();
-            let _ = c.kill();
-            let _ = c.wait();
-        }
     }
 
-    fn ensure_open(&mut self, bt_device: Option<&str>) -> io::Result<()> {
+    async fn ensure_open(&mut self, bt_device: Option<&str>) -> io::Result<()> {
+        if self.cancel.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
         let want_dev = bt_device.map(str::to_string);
-        let needs_reopen = self.child.is_none() || self.device != want_dev;
+        let needs_reopen = self.child.is_none() || self.stdin.is_none() || self.device != want_dev;
         if !needs_reopen {
             return Ok(());
         }
-        self.close();
+        self.close_graceful(true).await;
+
+        if self.cancel.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
 
         let helper = mini1_helper();
         let (mut cmd, mono) = match (&want_dev, helper) {
@@ -414,34 +601,95 @@ impl AplayHandle {
             }
         };
 
-        let child = cmd
+        // Do NOT set kill_on_drop(true) — Tokio's kill_on_drop sends SIGKILL which can wedge ALSA dmix!
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| io::Error::other(format!("Не удалось запустить aplay: {e}")))?;
-        self.shared_pid.store(child.id(), Ordering::SeqCst);
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("Нет stdin у aplay"))?;
+        let pid = child.id().unwrap_or(0);
+        self.shared_pid.store(pid, Ordering::SeqCst);
         self.child = Some(child);
+        self.stdin = Some(stdin);
         self.device = want_dev;
         self.use_mono = mono;
+
+        // Close race window if cancelled concurrently during spawn
+        if self.cancel.is_cancelled() {
+            self.close_graceful(true).await;
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
         Ok(())
     }
 
-    fn write_pcm(&mut self, stereo_48k: &[u8], bt_device: Option<&str>) -> io::Result<()> {
+    async fn write_pcm(&mut self, stereo_48k: &[u8], bt_device: Option<&str>) -> io::Result<()> {
         if stereo_48k.is_empty() {
             return Ok(());
         }
-        self.ensure_open(bt_device)?;
-        let bytes = if self.use_mono {
-            downmix_mono(stereo_48k, &mut self.mono_buf);
-            self.mono_buf.as_slice()
-        } else {
-            stereo_48k
-        };
-        if let Some(child) = self.child.as_mut()
-            && let Some(stdin) = child.stdin.as_mut()
-        {
-            stdin.write_all(bytes)?;
+        for attempt in 0..2u8 {
+            self.ensure_open(bt_device).await?;
+            let bytes: &[u8] = if self.use_mono {
+                downmix_mono(stereo_48k, &mut self.mono_buf);
+                self.mono_buf.as_slice()
+            } else {
+                stereo_48k
+            };
+            let Some(stdin) = self.stdin.as_mut() else {
+                return Err(io::Error::other("aplay stdin закрыт"));
+            };
+            let write_res = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                }
+                res = tokio::time::timeout(Duration::from_secs(3), stdin.write_all(bytes)) => res,
+            };
+            match write_res {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(e)) => {
+                    if self.cancel.is_cancelled() {
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                    }
+                    if attempt == 0 {
+                        eprintln!("tidal: ALSA write error ({e}), reopening aplay cleanly");
+                        self.close_graceful(true).await;
+                        let cancelled = tokio::select! {
+                            biased;
+                            _ = self.cancel.cancelled() => true,
+                            _ = tokio::time::sleep(Duration::from_millis(60)) => false,
+                        };
+                        if cancelled {
+                            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                        }
+                        continue;
+                    }
+                    return Err(e);
+                }
+                Err(_elapsed) => {
+                    if self.cancel.is_cancelled() {
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                    }
+                    if attempt == 0 {
+                        eprintln!("tidal: ALSA write timed out (3s), resetting aplay via SIGINT");
+                        self.close_graceful(true).await;
+                        let cancelled = tokio::select! {
+                            biased;
+                            _ = self.cancel.cancelled() => true,
+                            _ = tokio::time::sleep(Duration::from_millis(80)) => false,
+                        };
+                        if cancelled {
+                            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                        }
+                        continue;
+                    }
+                    return Err(io::Error::other("ALSA не принимает звук (таймаут)"));
+                }
+            }
         }
         Ok(())
     }
@@ -449,31 +697,54 @@ impl AplayHandle {
 
 impl Drop for AplayHandle {
     fn drop(&mut self) {
-        self.close();
+        drop(self.stdin.take());
+        if let Some(child) = self.child.take() {
+            #[cfg(unix)]
+            if let Some(pid) = child.id() {
+                send_signal(pid, libc::SIGINT);
+            }
+        }
+        self.shared_pid.store(0, Ordering::SeqCst);
     }
 }
 
-struct PcmPipeline {
+struct DecodeSink {
     rt: tokio::runtime::Handle,
-    host: HostLink,
-    cancel: Arc<AtomicBool>,
-    gain: Arc<AtomicU32>,
-    pos_ms: Arc<AtomicU64>,
-    aplay: AplayHandle,
+    cancel: CancelToken,
+    tx: mpsc::Sender<Vec<f32>>,
     resampler: Resampler,
-    pcm_accum: Vec<u8>,
     stereo_tmp: Vec<(f32, f32)>,
     resampled_tmp: Vec<(f32, f32)>,
-    first_chunk: bool,
-    frames_emitted: u64,
-    start_sec: f64,
-    last_state_push: Instant,
-    on_progress: Arc<dyn Fn(f64) + Send + Sync>,
+    float_accum: Vec<f32>,
 }
 
-impl PcmPipeline {
+impl DecodeSink {
+    fn new(rt: tokio::runtime::Handle, cancel: CancelToken, tx: mpsc::Sender<Vec<f32>>) -> Self {
+        Self {
+            rt,
+            cancel,
+            tx,
+            resampler: Resampler::default(),
+            stereo_tmp: Vec::with_capacity(4096),
+            resampled_tmp: Vec::with_capacity(4096),
+            float_accum: Vec::with_capacity(CHUNK_SAMPLES * 2),
+        }
+    }
+
+    fn send_chunk(&self, chunk: Vec<f32>) -> Result<(), String> {
+        let cancel = self.cancel.clone();
+        let tx = self.tx.clone();
+        self.rt.block_on(async move {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err("cancelled".to_string()),
+                r = tx.send(chunk) => r.map_err(|_| "cancelled".to_string()),
+            }
+        })
+    }
+
     fn push_samples(&mut self, src_rate: u32, channels: usize, interleaved: &[f32]) -> Result<(), String> {
-        if self.cancel.load(Ordering::Relaxed) {
+        if self.cancel.is_cancelled() {
             return Err("cancelled".into());
         }
         self.stereo_tmp.clear();
@@ -494,123 +765,27 @@ impl PcmPipeline {
         self.resampler
             .push_stereo(src_rate, &self.stereo_tmp, &mut self.resampled_tmp);
 
-        let cur_gain = f32::from_bits(self.gain.load(Ordering::Relaxed)).clamp(0.0, 1.0);
-        for i in 0..self.resampled_tmp.len() {
-            let (l, r) = self.resampled_tmp[i];
-            let fade = if self.frames_emitted < FADE_IN_FRAMES {
-                let t = self.frames_emitted as f64 / FADE_IN_FRAMES as f64;
-                (std::f64::consts::FRAC_PI_2 * t).sin() as f32
-            } else {
-                1.0
-            };
-            let g = cur_gain * fade;
-            let li = (l * g * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
-            let ri = (r * g * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
-            self.pcm_accum.extend_from_slice(&li.to_le_bytes());
-            self.pcm_accum.extend_from_slice(&ri.to_le_bytes());
-            self.frames_emitted += 1;
-
-            if self.pcm_accum.len() >= CHUNK_BYTES {
-                self.flush_chunk()?;
+        for &(l, r) in &self.resampled_tmp {
+            self.float_accum.push(l);
+            self.float_accum.push(r);
+            if self.float_accum.len() >= CHUNK_SAMPLES {
+                let chunk: Vec<f32> = self.float_accum.drain(..CHUNK_SAMPLES).collect();
+                self.send_chunk(chunk)?;
             }
         }
         Ok(())
     }
 
-    fn flush_chunk(&mut self) -> Result<(), String> {
-        if self.pcm_accum.len() < 4 {
-            return Ok(());
-        }
-        if self.cancel.load(Ordering::Relaxed) {
+    fn flush_tail(&mut self) -> Result<(), String> {
+        if self.cancel.is_cancelled() {
             return Err("cancelled".into());
         }
-        let usable = self.pcm_accum.len() - (self.pcm_accum.len() % 4);
-        let chunk: Vec<u8> = self.pcm_accum.drain(..usable).collect();
-        let b64 = B64.encode(&chunk);
-        let is_first = self.first_chunk;
-        self.first_chunk = false;
-
-        let host = self.host.clone();
-        let reply = self
-            .rt
-            .block_on(async move {
-                host.call(
-                    "music.pcm",
-                    json!({"first": is_first, "pcm": b64}),
-                    Duration::from_secs(3),
-                )
-                .await
-            })
-            .unwrap_or(Value::Null);
-
-        if self.cancel.load(Ordering::Relaxed) {
-            return Err("cancelled".into());
-        }
-
-        let bt_dev = reply.get("device").and_then(Value::as_str);
-        if reply.get("active").and_then(Value::as_bool) == Some(true) {
-            if let Some(p_b64) = reply.get("pcm").and_then(Value::as_str)
-                && !p_b64.is_empty()
-                && let Ok(decoded) = B64.decode(p_b64)
-            {
-                self.aplay
-                    .write_pcm(&decoded, bt_dev)
-                    .map_err(|e| format!("ALSA: {e}"))?;
-            }
-        } else {
-            self.aplay
-                .write_pcm(&chunk, bt_dev)
-                .map_err(|e| format!("ALSA: {e}"))?;
-        }
-
-        let pos_sec = self.start_sec + (self.frames_emitted as f64 / TARGET_RATE as f64);
-        self.pos_ms.store((pos_sec * 1000.0) as u64, Ordering::Relaxed);
-        if self.last_state_push.elapsed() >= Duration::from_secs(1) {
-            self.last_state_push = Instant::now();
-            (self.on_progress)(pos_sec);
+        let usable = self.float_accum.len() - (self.float_accum.len() % 2);
+        if usable > 0 {
+            let chunk: Vec<f32> = self.float_accum.drain(..usable).collect();
+            self.send_chunk(chunk)?;
         }
         Ok(())
-    }
-
-    fn finish(&mut self) {
-        if !self.cancel.load(Ordering::Relaxed) {
-            let _ = self.flush_chunk();
-            for _ in 0..20 {
-                if self.cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                let host = self.host.clone();
-                let reply = self
-                    .rt
-                    .block_on(async move {
-                        host.call(
-                            "music.pcm",
-                            json!({"first": false, "pcm": ""}),
-                            Duration::from_secs(2),
-                        )
-                        .await
-                    })
-                    .unwrap_or(Value::Null);
-                let bt_dev = reply.get("device").and_then(Value::as_str);
-                if let Some(p_b64) = reply.get("pcm").and_then(Value::as_str)
-                    && !p_b64.is_empty()
-                    && let Ok(decoded) = B64.decode(p_b64)
-                {
-                    let _ = self.aplay.write_pcm(&decoded, bt_dev);
-                }
-                if reply.get("active").and_then(Value::as_bool) != Some(true) {
-                    break;
-                }
-            }
-        } else {
-            let host = self.host.clone();
-            self.rt.spawn(async move {
-                let _ = host
-                    .call("music.pcm", json!({"first": false, "pcm": ""}), Duration::from_millis(300))
-                    .await;
-            });
-        }
-        self.aplay.close();
     }
 }
 
@@ -619,7 +794,7 @@ fn decode_media_source(
     mime_type: &str,
     codecs: &str,
     start_sec: f64,
-    pipe: &mut PcmPipeline,
+    sink: &mut DecodeSink,
 ) -> Result<(), String> {
     let mss = MediaSourceStream::new(source, Default::default());
     let mut hint = Hint::new();
@@ -643,7 +818,13 @@ fn decode_media_source(
             },
             &MetadataOptions::default(),
         )
-        .map_err(|e| format!("Декодер probe: {e}"))?;
+        .map_err(|e| {
+            if sink.cancel.is_cancelled() {
+                "cancelled".to_string()
+            } else {
+                format!("Декодер probe: {e}")
+            }
+        })?;
 
     let mut format = probed.format;
     let track = format
@@ -654,14 +835,19 @@ fn decode_media_source(
         .clone();
     let track_id = track.id;
 
-    if start_sec > 0.5 {
-        let _ = format.seek(
+    if start_sec > 0.5
+        && let Err(e) = format.seek(
             SeekMode::Coarse,
             SeekTo::Time {
                 time: Time::from(start_sec),
                 track_id: Some(track_id),
             },
-        );
+        )
+    {
+        if sink.cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        eprintln!("tidal: seek({start_sec:.1}s) warning: {e}");
     }
 
     let mut decoder = symphonia::default::get_codecs()
@@ -671,18 +857,21 @@ fn decode_media_source(
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
 
     loop {
-        if pipe.cancel.load(Ordering::Relaxed) {
+        if sink.cancel.is_cancelled() {
             return Err("cancelled".into());
         }
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(SymError::IoError(e)) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(SymError::IoError(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                return Err("cancelled".into());
+            }
             Err(SymError::ResetRequired) => {
                 decoder.reset();
                 continue;
             }
             Err(e) => {
-                if pipe.cancel.load(Ordering::Relaxed) {
+                if sink.cancel.is_cancelled() {
                     return Err("cancelled".into());
                 }
                 return Err(format!("Чтение пакета: {e}"));
@@ -706,16 +895,62 @@ fn decode_media_source(
                 }
                 if let Some(sb) = sample_buf.as_mut() {
                     sb.copy_interleaved_ref(audio_buf);
-                    pipe.push_samples(spec.rate, spec.channels.count(), sb.samples())?;
+                    sink.push_samples(spec.rate, spec.channels.count(), sb.samples())?;
                 }
             }
             Err(SymError::DecodeError(_)) => continue,
             Err(SymError::IoError(e)) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(format!("Ошибка декодирования: {e}")),
+            Err(e) => {
+                if sink.cancel.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                return Err(format!("Ошибка декодирования: {e}"));
+            }
         }
     }
 
     Ok(())
+}
+
+async fn fetch_bytes_cancellable(
+    client: &Client,
+    url: &str,
+    cancel: &CancelToken,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let mut last_err = format!("{label}: failed");
+    for attempt in 0..3u8 {
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        if attempt > 0 {
+            let backoff = Duration::from_millis(250 * (1 << (attempt - 1)));
+            let stop = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => true,
+                _ = tokio::time::sleep(backoff) => false,
+            };
+            if stop {
+                return Err("cancelled".into());
+            }
+        }
+        let res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("cancelled".into()),
+            r = async {
+                let resp = client.get(url).send().await.map_err(|e| format!("{label}: {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!("{label} HTTP {}", resp.status()));
+                }
+                resp.bytes().await.map(|b| b.to_vec()).map_err(|e| format!("{label} body: {e}"))
+            } => r,
+        };
+        match res {
+            Ok(b) => return Ok(b),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
 }
 
 pub enum PlaybackDone {
@@ -725,7 +960,7 @@ pub enum PlaybackDone {
 }
 
 struct ActiveJob {
-    cancel: Arc<AtomicBool>,
+    cancel: CancelToken,
     aplay_pid: Arc<AtomicU32>,
     handle: tokio::task::JoinHandle<()>,
 }
@@ -734,7 +969,9 @@ pub struct AudioPlayer {
     gain: Arc<AtomicU32>,
     pos_ms: Arc<AtomicU64>,
     generation: AtomicU64,
-    active: Mutex<Option<ActiveJob>>,
+    active: tokio::sync::Mutex<Option<ActiveJob>>,
+    /// Lock-free mirror for synchronous `Plugin::stop()` shutdown hook.
+    sync_cancel: Mutex<Option<(CancelToken, Arc<AtomicU32>)>>,
 }
 
 impl AudioPlayer {
@@ -743,7 +980,8 @@ impl AudioPlayer {
             gain: Arc::new(AtomicU32::new(0.475f32.to_bits())),
             pos_ms: Arc::new(AtomicU64::new(0)),
             generation: AtomicU64::new(0),
-            active: Mutex::new(None),
+            active: tokio::sync::Mutex::new(None),
+            sync_cancel: Mutex::new(None),
         }
     }
 
@@ -756,25 +994,81 @@ impl AudioPlayer {
         self.pos_ms.load(Ordering::Relaxed) as f64 / 1000.0
     }
 
-    /// Immediately stops playback and kills `aplay` lock-free so PCM is released within milliseconds.
-    pub fn stop(&self) -> u64 {
+    /// Stops playback cleanly using `SIGINT` and awaits full ALSA `dmix` release (~10-30 ms).
+    pub async fn stop_and_wait(&self) -> u64 {
         let new_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        if let Some(job) = self.active.lock().unwrap().take() {
-            job.cancel.store(true, Ordering::SeqCst);
-            let pid = job.aplay_pid.swap(0, Ordering::SeqCst);
+        let job = self.active.lock().await.take();
+        *self.sync_cancel.lock().unwrap() = None;
+
+        if let Some(mut job) = job {
+            job.cancel.cancel();
             #[cfg(unix)]
-            if pid > 1 {
-                unsafe {
-                    libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            {
+                let pid = job.aplay_pid.load(Ordering::SeqCst);
+                if pid > 1 {
+                    send_signal(pid, libc::SIGINT);
                 }
             }
-            job.handle.abort();
+            // Wait for consumer to finish closing aplay cleanly & flushing music.pcm
+            if tokio::time::timeout(Duration::from_millis(800), &mut job.handle)
+                .await
+                .is_err()
+            {
+                #[cfg(unix)]
+                {
+                    let pid = job.aplay_pid.load(Ordering::SeqCst);
+                    if pid > 1 {
+                        send_signal(pid, libc::SIGTERM);
+                    }
+                }
+                if tokio::time::timeout(Duration::from_millis(250), &mut job.handle)
+                    .await
+                    .is_err()
+                {
+                    #[cfg(unix)]
+                    {
+                        let pid = job.aplay_pid.swap(0, Ordering::SeqCst);
+                        if pid > 1 {
+                            send_signal(pid, libc::SIGKILL);
+                        }
+                    }
+                    job.handle.abort();
+                }
+            }
         }
         new_gen
     }
 
-    pub fn play(
+    /// Synchronous stop for `Plugin::stop()` on process shutdown — still uses `SIGINT` first.
+    pub fn stop_sync(&self) -> u64 {
+        let new_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some((cancel, pid_arc)) = self.sync_cancel.lock().unwrap().take() {
+            cancel.cancel();
+            #[cfg(unix)]
+            {
+                let pid = pid_arc.load(Ordering::SeqCst);
+                if pid > 1 {
+                    send_signal(pid, libc::SIGINT);
+                    for _ in 0..30 {
+                        if !pid_alive(pid) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    if pid_alive(pid) {
+                        send_signal(pid, libc::SIGTERM);
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+        }
+        new_gen
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_with_gen(
         &self,
+        my_gen: u64,
         tidal: Arc<TidalClient>,
         host: HostLink,
         track: Track,
@@ -782,80 +1076,85 @@ impl AudioPlayer {
         start_sec: f64,
         on_progress: Arc<dyn Fn(u64, f64) + Send + Sync>,
         on_done: Arc<dyn Fn(u64, PlaybackDone) + Send + Sync>,
-    ) -> u64 {
-        let my_gen = self.stop();
+    ) {
+        let mut active_guard = self.active.lock().await;
+        // Abort if a newer stop/start already bumped generation while we waited
+        if self.generation.load(Ordering::SeqCst) != my_gen {
+            return;
+        }
         self.pos_ms.store((start_sec.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
 
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = CancelToken::new();
         let aplay_pid = Arc::new(AtomicU32::new(0));
         let gain = self.gain.clone();
         let pos_ms = self.pos_ms.clone();
         let cancel_bg = cancel.clone();
         let pid_bg = aplay_pid.clone();
 
+        *self.sync_cancel.lock().unwrap() = Some((cancel.clone(), aplay_pid.clone()));
+
         let handle = tokio::spawn(async move {
-            let plan = match tidal.get_stream_plan(&track.id, &quality).await {
-                Ok(p) => p,
-                Err(e) => {
-                    if !cancel_bg.load(Ordering::Relaxed) {
-                        on_done(my_gen, PlaybackDone::Error(e));
-                    }
+            // 1. Fetch stream manifest (cancellable)
+            let plan = tokio::select! {
+                biased;
+                _ = cancel_bg.cancelled() => {
+                    on_done(my_gen, PlaybackDone::Cancelled);
                     return;
                 }
+                res = tidal.get_stream_plan(&track.id, &quality) => match res {
+                    Ok(p) => p,
+                    Err(e) => {
+                        if cancel_bg.is_cancelled() {
+                            on_done(my_gen, PlaybackDone::Cancelled);
+                        } else {
+                            on_done(my_gen, PlaybackDone::Error(e));
+                        }
+                        return;
+                    }
+                }
             };
-            if cancel_bg.load(Ordering::Relaxed) {
+            if cancel_bg.is_cancelled() {
+                on_done(my_gen, PlaybackDone::Cancelled);
                 return;
             }
+
+            let (tx, mut rx) = mpsc::channel::<Vec<f32>>(PCM_CHANNEL_CAP);
             let rt = tokio::runtime::Handle::current();
             let stream_client = tidal.stream_client();
-            let cancel_blk = cancel_bg.clone();
-            let prog_cb = on_progress.clone();
+            let cancel_prod = cancel_bg.clone();
+            let effective_start_ms = Arc::new(AtomicU64::new((start_sec.max(0.0) * 1000.0) as u64));
+            let start_ms_prod = effective_start_ms.clone();
 
-            let result = tokio::task::spawn_blocking(move || {
-                let mut pipe = PcmPipeline {
-                    rt: rt.clone(),
-                    host,
-                    cancel: cancel_blk.clone(),
-                    gain,
-                    pos_ms,
-                    aplay: AplayHandle::new(pid_bg),
-                    resampler: Resampler::default(),
-                    pcm_accum: Vec::with_capacity(CHUNK_BYTES * 2),
-                    stereo_tmp: Vec::with_capacity(4096),
-                    resampled_tmp: Vec::with_capacity(4096),
-                    first_chunk: true,
-                    frames_emitted: 0,
-                    start_sec: start_sec.max(0.0),
-                    last_state_push: Instant::now(),
-                    on_progress: Arc::new(move |pos| prog_cb(my_gen, pos)),
-                };
-
-                let decode_res = match plan {
+            // 2. Spawn producer task (HTTP streaming + symphonia decode + resample -> 1.6s jitter buffer)
+            let producer = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                let mut sink = DecodeSink::new(rt.clone(), cancel_prod.clone(), tx);
+                let res = match plan {
                     StreamPlan::DirectUrl {
                         url,
                         mime_type,
                         codecs,
-                        ..
-                    } => {
-                        match HttpSeekableSource::open(rt.clone(), stream_client, url, cancel_blk.clone()) {
-                            Ok(src) => decode_media_source(Box::new(src), &mime_type, &codecs, start_sec, &mut pipe),
-                            Err(e) => Err(format!("Открытие потока: {e}")),
+                    } => match HttpSeekableSource::open(rt.clone(), stream_client, url, cancel_prod.clone()) {
+                        Ok(src) => decode_media_source(Box::new(src), &mime_type, &codecs, start_sec, &mut sink),
+                        Err(e) => {
+                            if cancel_prod.is_cancelled() {
+                                Err("cancelled".into())
+                            } else {
+                                Err(format!("Открытие потока: {e}"))
+                            }
                         }
-                    }
+                    },
                     StreamPlan::DashSegments {
                         init_url,
                         segments,
                         mime_type,
                         codecs,
-                        ..
                     } => {
-                        let init_res = rt.block_on(async {
-                            let r = stream_client.get(&init_url).send().await.map_err(|e| e.to_string())?;
-                            if !r.status().is_success() {
-                                return Err(format!("DASH init HTTP {}", r.status()));
-                            }
-                            r.bytes().await.map(|b| b.to_vec()).map_err(|e| e.to_string())
-                        });
+                        let init_res = rt.block_on(fetch_bytes_cancellable(
+                            &stream_client,
+                            &init_url,
+                            &cancel_prod,
+                            "DASH init",
+                        ));
                         match init_res {
                             Err(e) => Err(e),
                             Ok(init_bytes) => {
@@ -865,21 +1164,19 @@ impl AudioPlayer {
                                     acc_sec += segments[seg_idx].1;
                                     seg_idx += 1;
                                 }
-                                pipe.start_sec = acc_sec;
+                                start_ms_prod.store((acc_sec * 1000.0) as u64, Ordering::Relaxed);
                                 let mut err_out = Ok(());
                                 for (seg_url, _) in segments.iter().skip(seg_idx) {
-                                    if cancel_blk.load(Ordering::Relaxed) {
+                                    if cancel_prod.is_cancelled() {
                                         err_out = Err("cancelled".into());
                                         break;
                                     }
-                                    let seg_bytes = rt.block_on(async {
-                                        let r = stream_client.get(seg_url).send().await.map_err(|e| e.to_string())?;
-                                        if !r.status().is_success() {
-                                            return Err(format!("DASH seg HTTP {}", r.status()));
-                                        }
-                                        r.bytes().await.map(|b| b.to_vec()).map_err(|e| e.to_string())
-                                    });
-                                    match seg_bytes {
+                                    match rt.block_on(fetch_bytes_cancellable(
+                                        &stream_client,
+                                        seg_url,
+                                        &cancel_prod,
+                                        "DASH seg",
+                                    )) {
                                         Ok(sb) => {
                                             let mut combined = Vec::with_capacity(init_bytes.len() + sb.len());
                                             combined.extend_from_slice(&init_bytes);
@@ -889,7 +1186,7 @@ impl AudioPlayer {
                                                 &mime_type,
                                                 &codecs,
                                                 0.0,
-                                                &mut pipe,
+                                                &mut sink,
                                             ) {
                                                 err_out = Err(e);
                                                 break;
@@ -906,17 +1203,224 @@ impl AudioPlayer {
                         }
                     }
                 };
+                if res.is_ok() {
+                    let _ = sink.flush_tail();
+                }
+                res
+            });
 
-                pipe.finish();
-                decode_res
-            })
-            .await;
+            // 3. Consumer: prebuffer 240ms, apply live gain/fade, route music.pcm, write to async aplay
+            let mut aplay = AplayHandle::new(pid_bg, cancel_bg.clone());
+            let mut prebuf: Vec<Vec<f32>> = Vec::with_capacity(PREBUFFER_CHUNKS);
+            let mut producer_eof = false;
 
-            if cancel_bg.load(Ordering::Relaxed) {
+            while prebuf.len() < PREBUFFER_CHUNKS {
+                let next = tokio::select! {
+                    biased;
+                    _ = cancel_bg.cancelled() => {
+                        drop(rx);
+                        let _ = producer.await;
+                        on_done(my_gen, PlaybackDone::Cancelled);
+                        return;
+                    }
+                    c = rx.recv() => c,
+                };
+                match next {
+                    Some(chunk) => prebuf.push(chunk),
+                    None => {
+                        producer_eof = true;
+                        break;
+                    }
+                }
+            }
+
+            let mut prebuf_iter = prebuf.into_iter();
+            let mut pcm_bytes: Vec<u8> = Vec::with_capacity(CHUNK_SAMPLES * 2);
+            let mut cur_gain = f32::from_bits(gain.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+            let mut first_chunk = true;
+            let mut sent_any_pcm = false;
+            let mut frames_emitted: u64 = 0;
+            let mut next_write = Instant::now();
+            let mut last_state_push = Instant::now();
+            let mut pushed_initial = false;
+            let mut consumer_err: Option<String> = None;
+
+            loop {
+                if cancel_bg.is_cancelled() {
+                    break;
+                }
+                let maybe_chunk = if let Some(c) = prebuf_iter.next() {
+                    Some(c)
+                } else if producer_eof {
+                    None
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = cancel_bg.cancelled() => break,
+                        c = rx.recv() => c,
+                    }
+                };
+                let Some(floats) = maybe_chunk else {
+                    break;
+                };
+
+                // Smooth gain update (instant ducking down, gentle ramp up)
+                let target_gain = f32::from_bits(gain.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+                cur_gain = if target_gain < cur_gain {
+                    target_gain
+                } else {
+                    cur_gain + (target_gain - cur_gain) * 0.18
+                };
+
+                pcm_bytes.clear();
+                for pair in floats.chunks_exact(2) {
+                    let fade = if frames_emitted < FADE_IN_FRAMES {
+                        let t = frames_emitted as f64 / FADE_IN_FRAMES as f64;
+                        (std::f64::consts::FRAC_PI_2 * t).sin() as f32
+                    } else {
+                        1.0
+                    };
+                    let g = cur_gain * fade;
+                    let li = (pair[0] * g * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
+                    let ri = (pair[1] * g * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
+                    pcm_bytes.extend_from_slice(&li.to_le_bytes());
+                    pcm_bytes.extend_from_slice(&ri.to_le_bytes());
+                    frames_emitted += 1;
+                }
+                if pcm_bytes.len() < 4 {
+                    continue;
+                }
+
+                let is_first = first_chunk;
+                first_chunk = false;
+                sent_any_pcm = true;
+                let b64 = B64.encode(&pcm_bytes);
+
+                let reply = tokio::select! {
+                    biased;
+                    _ = cancel_bg.cancelled() => break,
+                    r = host.call(
+                        "music.pcm",
+                        json!({"first": is_first, "pcm": b64}),
+                        Duration::from_secs(2),
+                    ) => r.unwrap_or(Value::Null),
+                };
+
+                if cancel_bg.is_cancelled() {
+                    break;
+                }
+
+                let bt_dev = reply.get("device").and_then(Value::as_str);
+                let core_paced = reply.get("paced").and_then(Value::as_bool) == Some(true);
+                let out_slice: Vec<u8> = if reply.get("active").and_then(Value::as_bool) == Some(true) {
+                    match reply.get("pcm").and_then(Value::as_str) {
+                        Some(p_b64) if !p_b64.is_empty() => match B64.decode(p_b64) {
+                            Ok(d) => d,
+                            Err(_) => Vec::new(),
+                        },
+                        _ => Vec::new(),
+                    }
+                } else {
+                    pcm_bytes.clone()
+                };
+
+                if !out_slice.is_empty() {
+                    if !is_first && !core_paced
+                        && let Some(deadline) = next_write.checked_sub(LEAD)
+                        && deadline > Instant::now()
+                    {
+                        let stop = tokio::select! {
+                            biased;
+                            _ = cancel_bg.cancelled() => true,
+                            _ = tokio::time::sleep_until(deadline.into()) => false,
+                        };
+                        if stop {
+                            break;
+                        }
+                    }
+
+                    if let Err(e) = aplay.write_pcm(&out_slice, bt_dev).await {
+                        if e.kind() != io::ErrorKind::Interrupted && !cancel_bg.is_cancelled() {
+                            consumer_err = Some(format!("ALSA: {e}"));
+                        }
+                        break;
+                    }
+                    let chunk_dur = Duration::from_secs_f64(out_slice.len() as f64 / BYTES_PER_SEC);
+                    next_write = next_write.max(Instant::now()) + chunk_dur;
+                }
+
+                let base_start = effective_start_ms.load(Ordering::Relaxed) as f64 / 1000.0;
+                let pos_sec = base_start + (frames_emitted as f64 / TARGET_RATE as f64);
+                pos_ms.store((pos_sec * 1000.0) as u64, Ordering::Relaxed);
+                if !pushed_initial || last_state_push.elapsed() >= Duration::from_secs(1) {
+                    pushed_initial = true;
+                    last_state_push = Instant::now();
+                    on_progress(my_gen, pos_sec);
+                }
+            }
+
+            // 4. Clean shutdown of aplay + music.pcm + producer
+            drop(rx);
+            let was_cancelled = cancel_bg.is_cancelled();
+
+            if !was_cancelled && consumer_err.is_none() && sent_any_pcm {
+                // Drain core music.pcm pipeline on natural EOF
+                for _ in 0..20 {
+                    if cancel_bg.is_cancelled() {
+                        break;
+                    }
+                    let reply = tokio::select! {
+                        biased;
+                        _ = cancel_bg.cancelled() => break,
+                        r = host.call(
+                            "music.pcm",
+                            json!({"first": false, "pcm": ""}),
+                            Duration::from_millis(1200),
+                        ) => r.unwrap_or(Value::Null),
+                    };
+                    let bt_dev = reply.get("device").and_then(Value::as_str);
+                    if let Some(p_b64) = reply.get("pcm").and_then(Value::as_str)
+                        && !p_b64.is_empty()
+                        && let Ok(decoded) = B64.decode(p_b64)
+                    {
+                        let _ = aplay.write_pcm(&decoded, bt_dev).await;
+                    }
+                    if reply.get("active").and_then(Value::as_bool) != Some(true) {
+                        break;
+                    }
+                }
+                aplay.close_graceful(false).await;
+            } else {
+                // Release ALSA dmix FIRST (clean SIGINT + wait ~10-30ms) before notifying core!
+                aplay.close_graceful(true).await;
+                if sent_any_pcm {
+                    let _ = host
+                        .call(
+                            "music.pcm",
+                            json!({"first": false, "pcm": ""}),
+                            Duration::from_millis(250),
+                        )
+                        .await;
+                }
+            }
+
+            // Reap producer thread cleanly (bounded wait on cancel so slow DNS never delays ALSA release)
+            if cancel_bg.is_cancelled() {
+                let _ = tokio::time::timeout(Duration::from_millis(200), producer).await;
                 on_done(my_gen, PlaybackDone::Cancelled);
                 return;
             }
-            match result {
+            let prod_res = producer.await;
+
+            if cancel_bg.is_cancelled() {
+                on_done(my_gen, PlaybackDone::Cancelled);
+                return;
+            }
+            if let Some(err) = consumer_err {
+                on_done(my_gen, PlaybackDone::Error(err));
+                return;
+            }
+            match prod_res {
                 Ok(Ok(())) => on_done(my_gen, PlaybackDone::Ended),
                 Ok(Err(e)) if e == "cancelled" => on_done(my_gen, PlaybackDone::Cancelled),
                 Ok(Err(e)) => on_done(my_gen, PlaybackDone::Error(e)),
@@ -924,11 +1428,10 @@ impl AudioPlayer {
             }
         });
 
-        *self.active.lock().unwrap() = Some(ActiveJob {
+        *active_guard = Some(ActiveJob {
             cancel,
             aplay_pid,
             handle,
         });
-        my_gen
     }
 }
