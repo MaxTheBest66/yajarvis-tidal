@@ -13,7 +13,7 @@ use std::{
 };
 use tidal::{TidalClient, Track, now_ms};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Idle,
     Loading,
@@ -28,6 +28,7 @@ struct PlayerState {
     dur: f64,
     generation: u64,
     consecutive_errors: u8,
+    track_retries: u8,
     error: String,
     queue: VecDeque<Track>,
     related: VecDeque<Track>,
@@ -53,6 +54,7 @@ impl Default for PlayerState {
             dur: 0.0,
             generation: 0,
             consecutive_errors: 0,
+            track_retries: 0,
             error: String::new(),
             queue: VecDeque::new(),
             related: VecDeque::new(),
@@ -183,6 +185,7 @@ struct TidalPlugin {
     tidal: Arc<TidalClient>,
     audio: Arc<AudioPlayer>,
     state: Arc<Mutex<PlayerState>>,
+    state_tx: tokio::sync::watch::Sender<Option<Value>>,
     history_path: PathBuf,
 }
 
@@ -202,37 +205,62 @@ impl TidalPlugin {
             st.history = hist;
         }
 
+        let (state_tx, mut state_rx) = tokio::sync::watch::channel::<Option<Value>>(None);
+        let host_bg = host.clone();
+        tokio::spawn(async move {
+            while state_rx.changed().await.is_ok() {
+                let latest = state_rx.borrow_and_update().clone();
+                if let Some(val) = latest {
+                    let _ = host_bg.call("music.state", val, Duration::from_secs(2)).await;
+                }
+            }
+        });
+
         let tidal = Arc::new(TidalClient::new(session_path, st.proxy_url.clone())?);
         Ok(Arc::new(Self {
             host,
             tidal,
             audio: Arc::new(AudioPlayer::new()),
             state: Arc::new(Mutex::new(st)),
+            state_tx,
             history_path,
         }))
     }
 
     fn push_state(self: &Arc<Self>) {
         let st = self.state.lock().unwrap().remote_state(None);
-        let host = self.host.clone();
-        tokio::spawn(async move {
-            let _ = host.call("music.state", st, Duration::from_secs(2)).await;
-        });
+        let _ = self.state_tx.send(Some(st));
     }
 
     async fn halt(self: &Arc<Self>, pause_only: bool) {
-        let cur_pos = self.audio.pos_sec();
+        {
+            let cur_pos = self.audio.pos_sec();
+            let pre_gen = self.audio.bump_generation();
+            let mut st = self.state.lock().unwrap();
+            st.generation = pre_gen;
+            if pause_only && !st.track.id.is_empty() {
+                st.pos = cur_pos.max(st.pos);
+                st.phase = Phase::Paused;
+            } else {
+                st.phase = Phase::Idle;
+                st.pos = 0.0;
+                st.dur = 0.0;
+            }
+            let _ = self.state_tx.send(Some(st.remote_state(None)));
+        }
         let new_gen = self.audio.stop_and_wait().await;
+        let final_pos = self.audio.pos_sec();
         let mut st = self.state.lock().unwrap();
         st.generation = new_gen;
         if pause_only && !st.track.id.is_empty() {
-            st.pos = cur_pos.max(st.pos);
+            st.pos = final_pos.max(st.pos);
             st.phase = Phase::Paused;
         } else {
             st.phase = Phase::Idle;
             st.pos = 0.0;
             st.dur = 0.0;
         }
+        let _ = self.state_tx.send(Some(st.remote_state(None)));
     }
 
     fn halt_sync(self: &Arc<Self>) {
@@ -249,10 +277,23 @@ impl TidalPlugin {
         tr: Track,
         start_sec: f64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Track> + Send + 'a>> {
+        self.start_track_inner(tr, start_sec, false)
+    }
+
+    fn start_track_inner<'a>(
+        self: &'a Arc<Self>,
+        tr: Track,
+        start_sec: f64,
+        is_retry: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Track> + Send + 'a>> {
         Box::pin(async move {
         let gen_id = self.audio.stop_and_wait().await;
         let quality = {
             let mut st = self.state.lock().unwrap();
+            let same_track = !tr.id.is_empty() && st.track.id == tr.id;
+            if !is_retry && !same_track {
+                st.track_retries = 0;
+            }
             st.generation = gen_id;
             st.error.clear();
             st.track = tr.clone();
@@ -265,23 +306,14 @@ impl TidalPlugin {
 
         let me_prog = self.clone();
         let on_progress = Arc::new(move |gen_id: u64, pos_sec: f64| {
-            let push_val = {
-                let mut st = me_prog.state.lock().unwrap();
-                if st.generation != gen_id || !st.is_playing() {
-                    None
-                } else {
-                    st.consecutive_errors = 0;
-                    st.phase = Phase::Playing;
-                    st.pos = pos_sec;
-                    Some(st.remote_state(None))
-                }
-            };
-            if let Some(v) = push_val {
-                let host = me_prog.host.clone();
-                tokio::spawn(async move {
-                    let _ = host.call("music.state", v, Duration::from_secs(2)).await;
-                });
+            let mut st = me_prog.state.lock().unwrap();
+            if st.generation != gen_id || !st.is_playing() {
+                return;
             }
+            st.consecutive_errors = 0;
+            st.phase = Phase::Playing;
+            st.pos = pos_sec;
+            let _ = me_prog.state_tx.send(Some(st.remote_state(None)));
         });
 
         let me_done = self.clone();
@@ -310,12 +342,29 @@ impl TidalPlugin {
                     }
                     PlaybackDone::Error(err) => {
                         eprintln!("tidal playback error: {err}");
+                        let retry_same = {
+                            let mut st = me.state.lock().unwrap();
+                            if st.generation != gen_id {
+                                return;
+                            }
+                            st.error = err.clone();
+                            if st.pos >= 5.0 && st.track_retries == 0 && !st.track.id.is_empty() {
+                                st.track_retries = 1;
+                                Some((st.track.clone(), st.pos))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((tr, pos)) = retry_same {
+                            eprintln!("tidal: mid-track error at {pos:.1}s ({err}), retrying same track once");
+                            let _ = me.start_track_inner(tr, pos, true).await;
+                            return;
+                        }
                         let should_advance = {
                             let mut st = me.state.lock().unwrap();
                             if st.generation != gen_id {
                                 return;
                             }
-                            st.error = err;
                             st.consecutive_errors = st.consecutive_errors.saturating_add(1);
                             st.consecutive_errors < 3
                         };
@@ -800,6 +849,26 @@ impl TidalPlugin {
                 if q_shuf {
                     shuffle = true;
                 }
+                if resolver::is_liked_query(&q_clean) {
+                    let tracks = self.tidal.get_favorite_tracks(500).await?;
+                    if tracks.is_empty() {
+                        return Err("В избранном Tidal нет треков".into());
+                    }
+                    let count = tracks.len();
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        st.liked_ids = tracks.iter().map(|t| t.id.clone()).collect();
+                    }
+                    let do_shuffle = index.is_none() || shuffle;
+                    let played = self
+                        .begin_batch(tracks, do_shuffle, queue_only, index, true, false, None)
+                        .await?;
+                    eprintln!("tidal: liked batch count={count} shuffle={do_shuffle} first={}", played.title);
+                    let mut v = json!(played);
+                    v["track"] = json!(played);
+                    v["playlist"] = json!("Мне нравится");
+                    return self.ok_reply(v, None);
+                }
                 let res = resolver::resolve_collection(
                     &self.tidal,
                     if q_clean.is_empty() { q } else { &q_clean },
@@ -843,23 +912,31 @@ impl TidalPlugin {
                 self.ok_reply(json!(tr), None)
             }
             "pause" => {
-                let playing = self.state.lock().unwrap().is_playing();
+                let (phase, pos, playing) = {
+                    let st = self.state.lock().unwrap();
+                    (st.phase, st.pos, st.is_playing())
+                };
+                eprintln!("tidal: op=pause phase={phase:?} pos={pos:.1}");
                 if playing {
                     self.halt(true).await;
                 }
                 let st = self.state.lock().unwrap().remote_state(Some(true));
+                let _ = self.state_tx.send(Some(st.clone()));
                 Ok(json!({ "state": st, "value": st }))
             }
             "resume" => {
-                let resume_tr = {
+                let (phase, track_id, pos, resume_tr) = {
                     let mut st = self.state.lock().unwrap();
-                    if st.phase == Phase::Paused && !st.track.id.is_empty() {
+                    let resume_tr = if matches!(st.phase, Phase::Paused | Phase::Idle) && !st.track.id.is_empty() {
                         st.consecutive_errors = 0;
+                        st.track_retries = 0;
                         Some((st.track.clone(), st.pos))
                     } else {
                         None
-                    }
+                    };
+                    (st.phase, st.track.id.clone(), st.pos, resume_tr)
                 };
+                eprintln!("tidal: op=resume phase={phase:?} track={track_id} pos={pos:.1}");
                 if let Some((tr, pos)) = resume_tr {
                     let played = self.start_track(tr, pos).await;
                     return self.ok_reply(json!(played), None);
@@ -921,6 +998,7 @@ impl TidalPlugin {
                         return Err("Сейчас ничего не играет".into());
                     }
                     st.consecutive_errors = 0;
+                    st.track_retries = 0;
                     let dur = if st.dur > 0.0 { st.dur } else { st.track.duration };
                     let mut t = if abs { delta } else { st.pos + delta };
                     if t < 0.0 {
@@ -1273,7 +1351,7 @@ impl TidalPlugin {
                     return Ok(json!("Библиотека Tidal пуста."));
                 }
                 Ok(json!(format!(
-                    "{}. Чтобы включить нужный, вызови play_music с «плейлист <точное название>».",
+                    "{}. Основной плейлист пользователя («мой плейлист» / «мои песни» / «любимые») — «Мне нравится», его включай через play_music с query «мне нравится». Чтобы включить другой плейлист или микс, вызови play_music с query «плейлист <точное название>».",
                     parts.join(". ")
                 )))
             }
@@ -1304,7 +1382,7 @@ impl Plugin for Wrapper {
             json!({
                 "type": "function",
                 "name": "tidal_list_playlists",
-                "description": "Возвращает список личных плейлистов, персональных миксов (My Daily Discovery, My Mix 1–8) и сохранённых альбомов пользователя в Tidal. Вызывай, когда пользователь спрашивает какие у него есть плейлисты или миксы, либо нужно уточнить точное название перед вызовом play_music с query «плейлист <название>».",
+                "description": "Возвращает список личных плейлистов, персональных миксов (My Daily Discovery, My Mix 1–8) и сохранённых альбомов пользователя в Tidal. Основной личный плейлист («мой плейлист», «мои песни», «мои треки», «любимые») — это «Мне нравится» (включай через play_music с query «мне нравится»). Вызывай, когда пользователь спрашивает какие у него есть плейлисты или миксы, либо нужно уточнить точное название перед вызовом play_music с query «плейлист <название>».",
                 "parameters": {
                     "type": "object",
                     "properties": {}

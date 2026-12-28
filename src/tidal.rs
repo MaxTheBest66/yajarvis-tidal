@@ -182,12 +182,12 @@ pub fn build_http_client(proxy_url: &str, streaming: bool) -> Result<Client, Str
     let mut builder = Client::builder()
         .no_proxy()
         .use_preconfigured_tls(tls_cfg)
-        .connect_timeout(Duration::from_secs(10))
-        .tcp_keepalive(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(if streaming { 8 } else { 10 }))
+        .tcp_keepalive(Duration::from_secs(if streaming { 15 } else { 20 }))
         .user_agent(USER_AGENT);
 
     if streaming {
-        builder = builder.read_timeout(Duration::from_secs(20));
+        builder = builder.read_timeout(Duration::from_secs(8));
     } else {
         builder = builder.timeout(Duration::from_secs(20));
     }

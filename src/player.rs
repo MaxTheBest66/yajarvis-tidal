@@ -165,11 +165,16 @@ impl Resampler {
 type ByteStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<bytes::Bytes>> + Send>>;
 
 /// Low-RAM seekable HTTP MediaSource for symphonia with instant cancellation,
-/// 64 KB header cache (avoids extra HTTPS reconnects during MP4/FLAC probing), and 3x retry.
+/// 64 KB header cache (avoids extra HTTPS reconnects during MP4/FLAC probing),
+/// expired URL refresh on 401/403, premature EOF recovery, and 5x retry.
 struct HttpSeekableSource {
     rt: tokio::runtime::Handle,
     client: Client,
+    tidal: Arc<TidalClient>,
+    track_id: String,
+    quality: String,
     url: String,
+    url_refreshed: bool,
     cancel: CancelToken,
     pos: u64,
     total_len: Option<u64>,
@@ -181,11 +186,23 @@ struct HttpSeekableSource {
 }
 
 impl HttpSeekableSource {
-    fn open(rt: tokio::runtime::Handle, client: Client, url: String, cancel: CancelToken) -> io::Result<Self> {
+    fn open(
+        rt: tokio::runtime::Handle,
+        client: Client,
+        tidal: Arc<TidalClient>,
+        track_id: String,
+        quality: String,
+        url: String,
+        cancel: CancelToken,
+    ) -> io::Result<Self> {
         let mut src = Self {
             rt,
             client,
+            tidal,
+            track_id,
+            quality,
             url,
+            url_refreshed: false,
             cancel,
             pos: 0,
             total_len: None,
@@ -208,12 +225,12 @@ impl HttpSeekableSource {
         self.buf_pos = 0;
 
         let mut last_err = io::Error::other("HTTP stream open failed");
-        for attempt in 0..3u8 {
+        for attempt in 0..4u8 {
             if self.cancel.is_cancelled() {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
             }
             if attempt > 0 {
-                let backoff = Duration::from_millis(250 * (1 << (attempt - 1)));
+                let backoff = Duration::from_millis(250 * (1 << (attempt - 1).min(3)));
                 let cancelled = self.rt.block_on(async {
                     tokio::select! {
                         biased;
@@ -234,7 +251,11 @@ impl HttpSeekableSource {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")),
-                    r = req.send() => r.map_err(|e| io::Error::other(format!("HTTP stream: {e}"))),
+                    r = tokio::time::timeout(Duration::from_secs(10), req.send()) => match r {
+                        Ok(Ok(resp)) => Ok(resp),
+                        Ok(Err(e)) => Err(io::Error::other(format!("HTTP stream: {e}"))),
+                        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "HTTP stream connect timeout (10s)")),
+                    },
                 }
             });
 
@@ -248,6 +269,34 @@ impl HttpSeekableSource {
             };
 
             let status = resp.status().as_u16();
+            if (status == 401 || status == 403) && !self.url_refreshed {
+                self.url_refreshed = true;
+                let tidal = self.tidal.clone();
+                let track_id = self.track_id.clone();
+                let quality = self.quality.clone();
+                let cancel = self.cancel.clone();
+                let refreshed = self.rt.block_on(async move {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Err("cancelled".to_string()),
+                        r = tokio::time::timeout(Duration::from_secs(10), tidal.get_stream_plan(&track_id, &quality)) => {
+                            r.map_err(|_| "timeout".to_string())?
+                        }
+                    }
+                });
+                match refreshed {
+                    Ok(StreamPlan::DirectUrl { url: new_url, .. }) => {
+                        eprintln!("tidal: refreshed expired stream URL for track {}", self.track_id);
+                        self.url = new_url;
+                        last_err = io::Error::other(format!("HTTP stream status {status}"));
+                        continue;
+                    }
+                    Err(e) if e == "cancelled" => {
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                    }
+                    _ => {}
+                }
+            }
             if status != 200 && status != 206 {
                 last_err = io::Error::other(format!("HTTP stream status {status}"));
                 if status >= 500 {
@@ -278,6 +327,60 @@ impl HttpSeekableSource {
                 {
                     self.total_len = Some(cl);
                 }
+                if offset > 0 {
+                    if offset > 256 * 1024 {
+                        return Err(io::Error::other("HTTP 200 ignored Range header"));
+                    }
+                    let mut stream: ByteStream = Box::pin(resp.bytes_stream());
+                    let cancel = self.cancel.clone();
+                    let drain_res = self.rt.block_on(async move {
+                        let mut skip = offset as usize;
+                        while skip > 0 {
+                            let item = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => {
+                                    return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                                }
+                                next = tokio::time::timeout(Duration::from_secs(10), stream.next()) => {
+                                    match next {
+                                        Ok(x) => x,
+                                        Err(_) => {
+                                            return Err(io::Error::new(
+                                                io::ErrorKind::TimedOut,
+                                                "HTTP Range drain timeout (10s)",
+                                            ));
+                                        }
+                                    }
+                                }
+                            };
+                            match item {
+                                Some(Ok(chunk)) => {
+                                    if chunk.len() <= skip {
+                                        skip -= chunk.len();
+                                    } else {
+                                        let rem = chunk[skip..].to_vec();
+                                        return Ok((stream, rem));
+                                    }
+                                }
+                                Some(Err(e)) => {
+                                    return Err(io::Error::other(format!("HTTP read: {e}")));
+                                }
+                                None => {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "HTTP 200 ended before Range offset",
+                                    ));
+                                }
+                            }
+                        }
+                        Ok((stream, Vec::new()))
+                    })?;
+                    self.pos = offset;
+                    self.buf = drain_res.1;
+                    self.buf_pos = 0;
+                    *self.stream.lock().unwrap() = Some(drain_res.0);
+                    return Ok(());
+                }
             }
 
             self.pos = offset;
@@ -297,10 +400,11 @@ impl HttpSeekableSource {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")),
-                item = stream.next() => match item {
-                    Some(Ok(b)) => Ok(Some(b)),
-                    Some(Err(e)) => Err(io::Error::other(format!("HTTP read: {e}"))),
-                    None => Ok(None),
+                item = tokio::time::timeout(Duration::from_secs(10), stream.next()) => match item {
+                    Ok(Some(Ok(b))) => Ok(Some(b)),
+                    Ok(Some(Err(e))) => Err(io::Error::other(format!("HTTP read: {e}"))),
+                    Ok(None) => Ok(None),
+                    Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "HTTP stream read timeout (10s)")),
                 }
             }
         })
@@ -334,12 +438,26 @@ impl HttpSeekableSource {
                     self.buf_pos = 0;
                     return Ok(true);
                 }
-                Ok(None) => return Ok(false),
+                Ok(None) => {
+                    if self.seekable
+                        && let Some(total) = self.total_len
+                        && self.pos < total
+                        && retries < 5
+                        && !self.cancel.is_cancelled()
+                    {
+                        retries += 1;
+                        eprintln!("tidal: HTTP premature EOF at byte {}/{} (retry {retries}/5)", self.pos, total);
+                        let cur = self.pos;
+                        self.connect_at(cur)?;
+                        continue;
+                    }
+                    return Ok(false);
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
                 Err(e) => {
-                    if self.seekable && retries < 3 && !self.cancel.is_cancelled() {
+                    if self.seekable && retries < 5 && !self.cancel.is_cancelled() {
                         retries += 1;
-                        eprintln!("tidal: HTTP stream retry {retries}/3 at byte {}: {e}", self.pos);
+                        eprintln!("tidal: HTTP stream retry {retries}/5 at byte {}: {e}", self.pos);
                         let cur = self.pos;
                         self.connect_at(cur)?;
                         continue;
@@ -1012,6 +1130,10 @@ impl AudioPlayer {
         self.pos_ms.load(Ordering::Relaxed) as f64 / 1000.0
     }
 
+    pub fn bump_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
     /// Stops playback cleanly using `SIGINT` and awaits full ALSA `dmix` release (~10-30 ms).
     pub async fn stop_and_wait(&self) -> u64 {
         let new_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1146,6 +1268,9 @@ impl AudioPlayer {
             let start_ms_prod = effective_start_ms.clone();
 
             // 2. Spawn producer task (HTTP streaming + symphonia decode + resample -> 1.6s jitter buffer)
+            let tidal_prod = tidal.clone();
+            let track_id_prod = track.id.clone();
+            let quality_prod = quality.clone();
             let producer = tokio::task::spawn_blocking(move || -> Result<(), String> {
                 let mut sink = DecodeSink::new(rt.clone(), cancel_prod.clone(), tx);
                 let res = match plan {
@@ -1153,7 +1278,15 @@ impl AudioPlayer {
                         url,
                         mime_type,
                         codecs,
-                    } => match HttpSeekableSource::open(rt.clone(), stream_client, url, cancel_prod.clone()) {
+                    } => match HttpSeekableSource::open(
+                        rt.clone(),
+                        stream_client,
+                        tidal_prod,
+                        track_id_prod,
+                        quality_prod,
+                        url,
+                        cancel_prod.clone(),
+                    ) {
                         Ok(src) => decode_media_source(Box::new(src), &mime_type, &codecs, start_sec, &mut sink),
                         Err(e) => {
                             if cancel_prod.is_cancelled() {
@@ -1334,7 +1467,14 @@ impl AudioPlayer {
                     tokio::select! {
                         biased;
                         _ = cancel_bg.cancelled() => break,
-                        c = rx.recv() => c,
+                        c = tokio::time::timeout(Duration::from_secs(18), rx.recv()) => match c {
+                            Ok(item) => item,
+                            Err(_) => {
+                                eprintln!("tidal: consumer stall watchdog triggered (18s without PCM)");
+                                consumer_err = Some("Поток Tidal завис (таймаут буфера)".into());
+                                break;
+                            }
+                        },
                     }
                 };
                 let Some(floats) = maybe_chunk else {

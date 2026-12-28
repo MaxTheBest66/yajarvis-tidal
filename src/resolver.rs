@@ -310,13 +310,8 @@ pub async fn resolve_collection(
     };
     let q_use = if qclean.is_empty() { qn.as_str() } else { qclean.as_str() };
 
-    if k == "liked"
-        || (!matches!(k.as_str(), "artist" | "album")
-            && ["мне нравится", "любим", "избранн", "лайк", "liked"]
-                .iter()
-                .any(|w| qn.contains(w)))
-    {
-        let tracks = tidal.get_favorite_tracks(100).await?;
+    if k == "liked" || (!matches!(k.as_str(), "artist" | "album") && is_liked_query(q)) {
+        let tracks = tidal.get_favorite_tracks(500).await?;
         if tracks.is_empty() {
             return Ok(None);
         }
@@ -649,9 +644,64 @@ pub fn is_wave_query(q: &str) -> bool {
 
 pub fn is_liked_query(q: &str) -> bool {
     let n = norm_text(q);
-    ["мне нравится", "любим", "избранн", "лайк", "liked"]
+    if ["мне нравится", "любим", "избранн", "лайк", "liked"]
         .iter()
         .any(|w| n.contains(w))
+    {
+        return true;
+    }
+    let stripped = strip_leading_words(&n, &["включи", "поставь", "запусти", "сыграй", "играй"]);
+    let stripped = remove_exact_phrases(
+        &stripped,
+        &[
+            "в случайном порядке",
+            "вперемешку",
+            "перемешай",
+            "перемешать",
+            "случайно",
+            "шаффл",
+            "shuffle",
+            "в тидале",
+            "на тидале",
+            "из тидала",
+            "через тидал",
+            "в тидал",
+            "на тидал",
+            "в тайдале",
+            "на тайдале",
+            "из тайдала",
+            "через тайдал",
+            "в тайдал",
+            "на тайдал",
+            "в tidal",
+            "на tidal",
+            "из tidal",
+            "через tidal",
+            "tidal",
+            "тидал",
+            "тайдал",
+        ],
+    );
+    matches!(
+        stripped.as_str(),
+        "мой плейлист"
+            | "моего плейлиста"
+            | "свой плейлист"
+            | "мой плэйлист"
+            | "мои песни"
+            | "мои треки"
+            | "моя музыка"
+            | "мою музыку"
+            | "моих песен"
+            | "моих треков"
+            | "мой список"
+            | "плейлист мой"
+            | "my playlist"
+            | "my tracks"
+            | "my songs"
+            | "my favorites"
+            | "my favourites"
+    )
 }
 
 pub fn strip_song_keyword(q: &str) -> (String, bool) {
@@ -783,4 +833,35 @@ pub fn detect_collection_intent(q: &str) -> Option<(&'static str, String)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn liked_query_matches_my_playlist_and_favorites_only() {
+        for q in [
+            "мой плейлист",
+            "Включи мой плейлист.",
+            "поставь мой плейлист вперемешку",
+            "мои песни",
+            "мои треки",
+            "мне нравится",
+            "любимые песни",
+            "включи мою музыку на тидале",
+            "my playlist",
+            "my tracks",
+        ] {
+            assert!(is_liked_query(q), "expected liked query for: {q}");
+        }
+        for q in [
+            "мой плейлист To Jhon",
+            "плейлист My Top",
+            "My Mix 1",
+            "плейлист для бега",
+        ] {
+            assert!(!is_liked_query(q), "expected NOT liked query for: {q}");
+        }
+    }
 }
