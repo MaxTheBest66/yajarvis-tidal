@@ -187,7 +187,7 @@ pub fn build_http_client(proxy_url: &str, streaming: bool) -> Result<Client, Str
         .user_agent(USER_AGENT);
 
     if streaming {
-        builder = builder.read_timeout(Duration::from_secs(8));
+        builder = builder.read_timeout(Duration::from_secs(12));
     } else {
         builder = builder.timeout(Duration::from_secs(20));
     }

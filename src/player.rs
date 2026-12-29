@@ -179,6 +179,7 @@ struct HttpSeekableSource {
     pos: u64,
     total_len: Option<u64>,
     seekable: bool,
+    report_seekable: bool,
     stream: Mutex<Option<ByteStream>>,
     buf: Vec<u8>,
     buf_pos: usize,
@@ -194,6 +195,7 @@ impl HttpSeekableSource {
         quality: String,
         url: String,
         cancel: CancelToken,
+        report_seekable: bool,
     ) -> io::Result<Self> {
         let mut src = Self {
             rt,
@@ -207,6 +209,7 @@ impl HttpSeekableSource {
             pos: 0,
             total_len: None,
             seekable: false,
+            report_seekable,
             stream: Mutex::new(None),
             buf: Vec::new(),
             buf_pos: 0,
@@ -564,7 +567,7 @@ impl Seek for HttpSeekableSource {
 
 impl MediaSource for HttpSeekableSource {
     fn is_seekable(&self) -> bool {
-        self.seekable
+        self.seekable && self.report_seekable
     }
 
     fn byte_len(&self) -> Option<u64> {
@@ -834,6 +837,7 @@ struct DecodeSink {
     stereo_tmp: Vec<(f32, f32)>,
     resampled_tmp: Vec<(f32, f32)>,
     float_accum: Vec<f32>,
+    chunks_sent: usize,
 }
 
 impl DecodeSink {
@@ -846,10 +850,15 @@ impl DecodeSink {
             stereo_tmp: Vec::with_capacity(4096),
             resampled_tmp: Vec::with_capacity(4096),
             float_accum: Vec::with_capacity(CHUNK_SAMPLES * 2),
+            chunks_sent: 0,
         }
     }
 
-    fn send_chunk(&self, chunk: Vec<f32>) -> Result<(), String> {
+    fn sent_any(&self) -> bool {
+        self.chunks_sent > 0
+    }
+
+    fn send_chunk(&mut self, chunk: Vec<f32>) -> Result<(), String> {
         let cancel = self.cancel.clone();
         let tx = self.tx.clone();
         self.rt.block_on(async move {
@@ -858,7 +867,9 @@ impl DecodeSink {
                 _ = cancel.cancelled() => Err("cancelled".to_string()),
                 r = tx.send(chunk) => r.map_err(|_| "cancelled".to_string()),
             }
-        })
+        })?;
+        self.chunks_sent += 1;
+        Ok(())
     }
 
     fn push_samples(&mut self, src_rate: u32, channels: usize, interleaved: &[f32]) -> Result<(), String> {
@@ -883,7 +894,8 @@ impl DecodeSink {
         self.resampler
             .push_stereo(src_rate, &self.stereo_tmp, &mut self.resampled_tmp);
 
-        for &(l, r) in &self.resampled_tmp {
+        for i in 0..self.resampled_tmp.len() {
+            let (l, r) = self.resampled_tmp[i];
             self.float_accum.push(l);
             self.float_accum.push(r);
             if self.float_accum.len() >= CHUNK_SAMPLES {
@@ -1236,6 +1248,7 @@ impl AudioPlayer {
         *self.sync_cancel.lock().unwrap() = Some((cancel.clone(), aplay_pid.clone()));
 
         let handle = tokio::spawn(async move {
+            let started_at = Instant::now();
             // 1. Fetch stream manifest (cancellable)
             let plan = tokio::select! {
                 biased;
@@ -1278,24 +1291,72 @@ impl AudioPlayer {
                         url,
                         mime_type,
                         codecs,
-                    } => match HttpSeekableSource::open(
-                        rt.clone(),
-                        stream_client,
-                        tidal_prod,
-                        track_id_prod,
-                        quality_prod,
-                        url,
-                        cancel_prod.clone(),
-                    ) {
-                        Ok(src) => decode_media_source(Box::new(src), &mime_type, &codecs, start_sec, &mut sink),
-                        Err(e) => {
-                            if cancel_prod.is_cancelled() {
-                                Err("cancelled".into())
-                            } else {
-                                Err(format!("Открытие потока: {e}"))
+                    } => {
+                        let initial_seekable = start_sec > 0.5;
+                        match HttpSeekableSource::open(
+                            rt.clone(),
+                            stream_client.clone(),
+                            tidal_prod.clone(),
+                            track_id_prod.clone(),
+                            quality_prod.clone(),
+                            url.clone(),
+                            cancel_prod.clone(),
+                            initial_seekable,
+                        ) {
+                            Ok(src) => {
+                                let res = decode_media_source(
+                                    Box::new(src),
+                                    &mime_type,
+                                    &codecs,
+                                    start_sec,
+                                    &mut sink,
+                                );
+                                match res {
+                                    Err(ref e)
+                                        if !initial_seekable
+                                            && !sink.sent_any()
+                                            && !cancel_prod.is_cancelled()
+                                            && e.to_lowercase().contains("missing moov") =>
+                                    {
+                                        eprintln!("tidal: non-faststart MP4, retrying seekable probe");
+                                        match HttpSeekableSource::open(
+                                            rt.clone(),
+                                            stream_client,
+                                            tidal_prod,
+                                            track_id_prod,
+                                            quality_prod,
+                                            url,
+                                            cancel_prod.clone(),
+                                            true,
+                                        ) {
+                                            Ok(src2) => decode_media_source(
+                                                Box::new(src2),
+                                                &mime_type,
+                                                &codecs,
+                                                start_sec,
+                                                &mut sink,
+                                            ),
+                                            Err(e2) => {
+                                                if cancel_prod.is_cancelled() {
+                                                    Err("cancelled".into())
+                                                } else {
+                                                    Err(format!("Открытие потока: {e2}"))
+                                                }
+                                            }
+                                        }
+                                    }
+                                    other => other,
+                                }
+                            }
+                            Err(e) => {
+                                if cancel_prod.is_cancelled() {
+                                    Err("cancelled".into())
+                                } else {
+                                    Err(format!("Открытие потока: {e}"))
+                                }
                             }
                         }
-                    },
+                    }
                     StreamPlan::DashSegments {
                         init_url,
                         segments,
@@ -1386,6 +1447,11 @@ impl AudioPlayer {
                     }
                 }
             }
+            eprintln!(
+                "tidal: prebuffered {} chunks in {} ms",
+                prebuf.len(),
+                started_at.elapsed().as_millis()
+            );
 
             // 3b. If triggered during a voice dialog, hold audio output (track is already prebuffered in RAM)
             // until the assistant finishes speaking (`dialog.ended`), up to a 10s safety cap for slower Classic LLM+TTS / keep_talking.
@@ -1650,5 +1716,51 @@ impl AudioPlayer {
             aplay_pid,
             handle,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn http_source_gates_reported_seekable_while_keeping_range_retry_flag() {
+        let rt = tokio::runtime::Handle::current();
+        let tidal = Arc::new(
+            TidalClient::new(
+                std::env::temp_dir().join("yajarvis-tidal-nonexistent-session.json"),
+                String::new(),
+            )
+            .unwrap(),
+        );
+        let client = tidal.stream_client();
+        let mk = |seekable: bool, report_seekable: bool| HttpSeekableSource {
+            rt: rt.clone(),
+            client: client.clone(),
+            tidal: tidal.clone(),
+            track_id: "1".into(),
+            quality: "LOSSLESS".into(),
+            url: "http://127.0.0.1/test.mp4".into(),
+            url_refreshed: false,
+            cancel: CancelToken::new(),
+            pos: 0,
+            total_len: Some(1024),
+            seekable,
+            report_seekable,
+            stream: Mutex::new(None),
+            buf: Vec::new(),
+            buf_pos: 0,
+            head_cache: Vec::new(),
+        };
+
+        let fast = mk(true, false);
+        assert!(fast.seekable, "Range retry flag must stay enabled");
+        assert!(!fast.is_seekable(), "fast start must hide seekable from isomp4 probe");
+
+        let seeking = mk(true, true);
+        assert!(seeking.is_seekable());
+
+        let non_range = mk(false, true);
+        assert!(!non_range.is_seekable());
     }
 }
