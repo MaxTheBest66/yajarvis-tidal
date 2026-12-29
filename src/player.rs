@@ -1388,7 +1388,7 @@ impl AudioPlayer {
             }
 
             // 3b. If triggered during a voice dialog, hold audio output (track is already prebuffered in RAM)
-            // until the assistant finishes speaking (`dialog.ended`), up to a 5s safety cap for keep_talking.
+            // until the assistant finishes speaking (`dialog.ended`), up to a 10s safety cap for slower Classic LLM+TTS / keep_talking.
             if !cancel_bg.is_cancelled() {
                 let mut dialog_now = in_dialog.load(Ordering::Acquire);
                 if !dialog_now {
@@ -1402,7 +1402,7 @@ impl AudioPlayer {
                 }
                 if dialog_now {
                     eprintln!("tidal: waiting for assistant speech to finish before opening ALSA");
-                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let deadline = Instant::now() + Duration::from_secs(10);
                     loop {
                         if cancel_bg.is_cancelled() || Instant::now() >= deadline {
                             break;
@@ -1426,7 +1426,7 @@ impl AudioPlayer {
                                 let _ = tokio::select! {
                                     biased;
                                     _ = cancel_bg.cancelled() => {},
-                                    _ = tokio::time::sleep(Duration::from_millis(40)) => {},
+                                    _ = tokio::time::sleep(Duration::from_millis(150)) => {},
                                 };
                                 break;
                             }
