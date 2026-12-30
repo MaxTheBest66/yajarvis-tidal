@@ -289,6 +289,7 @@ fn strip_parens(s: &str) -> String {
 pub struct ResolvedCollection {
     pub title: String,
     pub is_mix: bool,
+    pub is_liked: bool,
     pub tracks: Vec<Track>,
 }
 
@@ -311,13 +312,14 @@ pub async fn resolve_collection(
     let q_use = if qclean.is_empty() { qn.as_str() } else { qclean.as_str() };
 
     if k == "liked" || (!matches!(k.as_str(), "artist" | "album") && is_liked_query(q)) {
-        let tracks = tidal.get_favorite_tracks(500).await?;
+        let tracks = tidal.get_all_favorite_tracks(false).await?;
         if tracks.is_empty() {
             return Ok(None);
         }
         return Ok(Some(ResolvedCollection {
             title: "Мне нравится".into(),
             is_mix: false,
+            is_liked: true,
             tracks,
         }));
     }
@@ -379,6 +381,7 @@ pub async fn resolve_collection(
                 return Ok(Some(ResolvedCollection {
                     title: if title.is_empty() { best.title.clone() } else { title },
                     is_mix: best.id.starts_with("mix:"),
+                    is_liked: false,
                     tracks,
                 }));
             }
@@ -422,6 +425,7 @@ pub async fn resolve_collection(
                                     return Ok(Some(ResolvedCollection {
                                         title: if title.is_empty() { sa.title } else { title },
                                         is_mix: false,
+                                        is_liked: false,
                                         tracks,
                                     }));
                                 }
@@ -448,6 +452,7 @@ pub async fn resolve_collection(
                             return Ok(Some(ResolvedCollection {
                                 title: if title.is_empty() { sa.title } else { title },
                                 is_mix: false,
+                                is_liked: false,
                                 tracks,
                             }));
                         }
@@ -474,6 +479,7 @@ pub async fn resolve_collection(
                                 return Ok(Some(ResolvedCollection {
                                     title: if title.is_empty() { sa.title } else { title },
                                     is_mix: false,
+                                    is_liked: false,
                                     tracks,
                                 }));
                             }
@@ -499,6 +505,7 @@ pub async fn resolve_collection(
                             return Ok(Some(ResolvedCollection {
                                 title: if title.is_empty() { sa.title } else { title },
                                 is_mix: false,
+                                is_liked: false,
                                 tracks,
                             }));
                         }
@@ -515,6 +522,7 @@ pub async fn resolve_collection(
                         return Ok(Some(ResolvedCollection {
                             title: if title.is_empty() { sp.title } else { title },
                             is_mix: false,
+                            is_liked: false,
                             tracks,
                         }));
                     }
@@ -651,6 +659,7 @@ pub fn is_liked_query(q: &str) -> bool {
         return true;
     }
     let stripped = strip_leading_words(&n, &["включи", "поставь", "запусти", "сыграй", "играй"]);
+    let stripped = strip_leading_words(&stripped, &["плейлист", "плейлиста"]);
     let stripped = remove_exact_phrases(
         &stripped,
         &[
@@ -850,6 +859,9 @@ mod tests {
             "мне нравится",
             "любимые песни",
             "включи мою музыку на тидале",
+            "плейлист мои песни",
+            "плейлист мой плейлист",
+            "включи плейлист мои треки",
             "my playlist",
             "my tracks",
         ] {

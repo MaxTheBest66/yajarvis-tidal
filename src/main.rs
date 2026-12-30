@@ -39,6 +39,8 @@ struct PlayerState {
     radio: bool,
     wave_mode: bool,
     playlist: bool,
+    shuffled: bool,
+    liked_session: bool,
     is_repeat: bool,
     repeat_all: bool,
     quality: String,
@@ -65,6 +67,8 @@ impl Default for PlayerState {
             radio: true,
             wave_mode: false,
             playlist: false,
+            shuffled: false,
+            liked_session: false,
             is_repeat: false,
             repeat_all: false,
             quality: "LOSSLESS".into(),
@@ -429,13 +433,29 @@ impl TidalPlugin {
         playlist: bool,
         wave: bool,
         radio_override: Option<bool>,
+        liked_session: bool,
     ) -> Result<Track, String> {
         if tracks.is_empty() {
             return Err("Нет доступных треков".into());
         }
-        if shuffle {
+        if shuffle && index.is_some() {
             let mut rng = rand::thread_rng();
             tracks.shuffle(&mut rng);
+        } else if shuffle {
+            let avoid: HashSet<String> = {
+                let st = self.state.lock().unwrap();
+                let mut a = HashSet::new();
+                if !st.track.id.is_empty() {
+                    a.insert(st.track.id.clone());
+                }
+                for h in st.history.iter().take(5) {
+                    if !h.id.is_empty() {
+                        a.insert(h.id.clone());
+                    }
+                }
+                a
+            };
+            shuffle_avoiding_recent(&mut tracks, &avoid);
         }
         if queue_only {
             let need_start = {
@@ -453,9 +473,10 @@ impl TidalPlugin {
             return Ok(self.state.lock().unwrap().track.clone());
         }
 
+        let total = tracks.len();
         let start_idx = index.unwrap_or(0).min(tracks.len().saturating_sub(1));
         let first = tracks[start_idx].clone();
-        let need_radio = {
+        let (need_radio, queued_len) = {
             let mut st = self.state.lock().unwrap();
             if !st.track.id.is_empty() {
                 let prev = st.track.clone();
@@ -470,11 +491,20 @@ impl TidalPlugin {
             st.consecutive_errors = 0;
             st.playlist = playlist;
             st.wave_mode = wave;
+            st.shuffled = shuffle;
+            st.liked_session = liked_session;
             if let Some(r) = radio_override {
                 st.radio = r;
             }
-            st.queue.is_empty() && (st.radio || st.wave_mode)
+            (st.queue.is_empty() && (st.radio || st.wave_mode), st.queue.len())
         };
+
+        if liked_session {
+            eprintln!(
+                "tidal: liked batch count={total} queued={queued_len} shuffle={shuffle} first={}",
+                first.title
+            );
+        }
 
         let played = self.start_track(first, 0.0).await;
         if need_radio {
@@ -507,14 +537,28 @@ impl TidalPlugin {
                 if st.prev_stack.len() > 40 {
                     st.prev_stack.remove(0);
                 }
-                if st.playlist || st.repeat_all {
+                if st.playlist || st.repeat_all || st.liked_session {
                     st.played.push(prev);
                 }
             }
             if let Some(nxt) = st.queue.pop_front() {
-                Some((nxt, st.queue.is_empty() && st.related.is_empty() && (st.radio || st.wave_mode)))
-            } else if st.repeat_all && !st.played.is_empty() {
-                let mut loop_q: VecDeque<Track> = st.played.drain(..).collect();
+                Some((
+                    nxt,
+                    st.queue.is_empty()
+                        && !st.liked_session
+                        && st.related.is_empty()
+                        && (st.radio || st.wave_mode),
+                ))
+            } else if st.repeat_all && !st.liked_session && !st.played.is_empty() {
+                let mut loop_v: Vec<Track> = st.played.drain(..).collect();
+                if st.shuffled && loop_v.len() > 1 {
+                    let mut avoid = HashSet::new();
+                    if !cur_tr.id.is_empty() {
+                        avoid.insert(cur_tr.id.clone());
+                    }
+                    shuffle_avoiding_recent(&mut loop_v, &avoid);
+                }
+                let mut loop_q: VecDeque<Track> = loop_v.into();
                 let first = loop_q.pop_front().unwrap();
                 st.queue = loop_q;
                 Some((first, false))
@@ -533,6 +577,33 @@ impl TidalPlugin {
                 });
             }
             return Ok(Some(tr));
+        }
+
+        let is_liked_session = self.state.lock().unwrap().liked_session;
+        if is_liked_session {
+            let mut refill = match self.tidal.get_all_favorite_tracks(true).await {
+                Ok(tracks) if !tracks.is_empty() => tracks,
+                _ => self.state.lock().unwrap().played.clone(),
+            };
+            if !refill.is_empty() {
+                let mut avoid = HashSet::new();
+                if !cur_tr.id.is_empty() {
+                    avoid.insert(cur_tr.id.clone());
+                }
+                shuffle_avoiding_recent(&mut refill, &avoid);
+                let total = refill.len();
+                let first = refill.remove(0);
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.liked_ids = refill.iter().map(|t| t.id.clone()).chain(std::iter::once(first.id.clone())).collect();
+                    st.played.clear();
+                    st.queue = refill.into();
+                    st.shuffled = true;
+                }
+                let tr = self.start_track(first, 0.0).await;
+                eprintln!("tidal: refilled liked queue count={total} next={}", tr.title);
+                return Ok(Some(tr));
+            }
         }
 
         let (want_radio, prev_id, has_related) = {
@@ -577,7 +648,7 @@ impl TidalPlugin {
             .into_iter()
             .next()
             .ok_or_else(|| format!("Ничего не нашёл в Tidal по запросу «{q}»"))?;
-        self.begin_batch(vec![first], false, false, None, false, false, None)
+        self.begin_batch(vec![first], false, false, None, false, false, None, false)
             .await
     }
 
@@ -587,7 +658,7 @@ impl TidalPlugin {
             return Err("Не удалось подобрать треки в Tidal".into());
         }
         let tr = self
-            .begin_batch(tracks, false, false, None, false, true, Some(true))
+            .begin_batch(tracks, false, false, None, false, true, Some(true), false)
             .await?;
         Ok((tr, title))
     }
@@ -670,21 +741,19 @@ impl TidalPlugin {
                     return self.ok_reply(json!(tr), None);
                 }
 
-                // 2. Liked tracks (always shuffled on voice/play even if host passes shuffle=false)
+                // 2. Liked tracks (always load ALL and shuffle on voice/play even if host passes shuffle=false)
                 if resolver::is_liked_query(&q_no_shuf) {
-                    let tracks = self.tidal.get_favorite_tracks(500).await?;
+                    let tracks = self.tidal.get_all_favorite_tracks(false).await?;
                     if tracks.is_empty() {
                         return Err("В избранном Tidal пока нет треков".into());
                     }
-                    let count = tracks.len();
                     {
                         let mut st = self.state.lock().unwrap();
                         st.liked_ids = tracks.iter().map(|t| t.id.clone()).collect();
                     }
                     let tr = self
-                        .begin_batch(tracks, true, false, None, true, false, None)
+                        .begin_batch(tracks, true, false, None, true, false, None, true)
                         .await?;
-                    eprintln!("tidal: liked batch count={count} shuffle=true first={}", tr.title);
                     return self.ok_reply(json!(tr), None);
                 }
 
@@ -696,28 +765,33 @@ impl TidalPlugin {
                     fallback_q = col_q.clone();
                     if kind == "artist" {
                         if let Some(res) = resolver::resolve_collection(&self.tidal, &col_q, "artist", false, 58.0, true, false).await? {
-                            let tr = self.begin_batch(res.tracks, shuffle, false, None, true, false, None).await?;
+                            let tr = self.begin_batch(res.tracks, shuffle, false, None, true, false, None, false).await?;
                             let mut v = json!(tr);
                             v["track"] = json!(tr);
                             v["playlist"] = json!(res.title);
                             return self.ok_reply(v, None);
                         }
                         if let Some(res) = resolver::resolve_collection(&self.tidal, &col_q, "album", false, 58.0, false, true).await? {
-                            let tr = self.begin_batch(res.tracks, shuffle, false, None, true, false, None).await?;
+                            let tr = self.begin_batch(res.tracks, shuffle, false, None, true, false, None, false).await?;
                             let mut v = json!(tr);
                             v["track"] = json!(tr);
                             v["playlist"] = json!(res.title);
                             return self.ok_reply(v, None);
                         }
                         if let Some(res) = resolver::resolve_collection(&self.tidal, &col_q, "artist", false, 58.0, false, false).await? {
-                            let tr = self.begin_batch(res.tracks, shuffle, false, None, true, false, None).await?;
+                            let tr = self.begin_batch(res.tracks, shuffle, false, None, true, false, None, false).await?;
                             let mut v = json!(tr);
                             v["track"] = json!(tr);
                             v["playlist"] = json!(res.title);
                             return self.ok_reply(v, None);
                         }
                     } else if let Some(res) = resolver::resolve_collection(&self.tidal, &col_q, kind, false, 58.0, false, false).await? {
-                        let tr = self.begin_batch(res.tracks, shuffle, false, None, true, res.is_mix, None).await?;
+                        let do_shuf = if res.is_liked { true } else { shuffle };
+                        if res.is_liked {
+                            let mut st = self.state.lock().unwrap();
+                            st.liked_ids = res.tracks.iter().map(|t| t.id.clone()).collect();
+                        }
+                        let tr = self.begin_batch(res.tracks, do_shuf, false, None, true, res.is_mix, None, res.is_liked).await?;
                         let mut v = json!(tr);
                         v["track"] = json!(tr);
                         v["playlist"] = json!(res.title);
@@ -730,7 +804,12 @@ impl TidalPlugin {
 
                 // 4. Bare personal playlist/mix match (high confidence)
                 if let Some(res) = resolver::resolve_collection(&self.tidal, &q_no_shuf, "playlist", true, 88.0, false, false).await? {
-                    let tr = self.begin_batch(res.tracks, shuffle, false, None, true, res.is_mix, None).await?;
+                    let do_shuf = if res.is_liked { true } else { shuffle };
+                    if res.is_liked {
+                        let mut st = self.state.lock().unwrap();
+                        st.liked_ids = res.tracks.iter().map(|t| t.id.clone()).collect();
+                    }
+                    let tr = self.begin_batch(res.tracks, do_shuf, false, None, true, res.is_mix, None, res.is_liked).await?;
                     let mut v = json!(tr);
                     v["track"] = json!(tr);
                     v["playlist"] = json!(res.title);
@@ -739,7 +818,7 @@ impl TidalPlugin {
 
                 // 5. Bare band/artist match (top 40 popular tracks)
                 if let Some(res) = resolver::resolve_collection(&self.tidal, &q_no_shuf, "artist", false, 58.0, true, false).await? {
-                    let tr = self.begin_batch(res.tracks, shuffle, false, None, true, false, None).await?;
+                    let tr = self.begin_batch(res.tracks, shuffle, false, None, true, false, None, false).await?;
                     let mut v = json!(tr);
                     v["track"] = json!(tr);
                     v["playlist"] = json!(res.title);
@@ -748,7 +827,7 @@ impl TidalPlugin {
 
                 // 6. Bare album match (multi-track albums)
                 if let Some(res) = resolver::resolve_collection(&self.tidal, &q_no_shuf, "album", false, 58.0, false, true).await? {
-                    let tr = self.begin_batch(res.tracks, shuffle, false, None, true, false, None).await?;
+                    let tr = self.begin_batch(res.tracks, shuffle, false, None, true, false, None, false).await?;
                     let mut v = json!(tr);
                     v["track"] = json!(tr);
                     v["playlist"] = json!(res.title);
@@ -765,15 +844,14 @@ impl TidalPlugin {
                     return Err("Не указан id трека".into());
                 }
                 let tr = self.tidal.get_track(id).await?;
-                let played = self.begin_batch(vec![tr], false, false, None, false, false, None).await?;
+                let played = self.begin_batch(vec![tr], false, false, None, false, false, None, false).await?;
                 self.ok_reply(json!(played), None)
             }
             "play_liked" => {
-                let tracks = self.tidal.get_favorite_tracks(500).await?;
+                let tracks = self.tidal.get_all_favorite_tracks(false).await?;
                 if tracks.is_empty() {
                     return Err("В избранном Tidal нет треков".into());
                 }
-                let count = tracks.len();
                 {
                     let mut st = self.state.lock().unwrap();
                     st.liked_ids = tracks.iter().map(|t| t.id.clone()).collect();
@@ -789,9 +867,9 @@ impl TidalPlugin {
                         true,
                         false,
                         None,
+                        true,
                     )
                     .await?;
-                eprintln!("tidal: liked batch count={count} shuffle={do_shuffle} first={}", played.title);
                 self.ok_reply(json!(played), None)
             }
             "play_album" => {
@@ -810,6 +888,7 @@ impl TidalPlugin {
                         true,
                         false,
                         None,
+                        false,
                     )
                     .await?;
                 let mut v = json!(played);
@@ -825,8 +904,9 @@ impl TidalPlugin {
                 let index = args["index"].as_u64().map(|n| n as usize);
 
                 if !cid.is_empty() {
+                    let is_liked = cid == "liked";
                     let (title, tracks) = self.tidal.fetch_collection_tracks(cid).await?;
-                    if cid == "liked" {
+                    if is_liked {
                         let mut st = self.state.lock().unwrap();
                         st.liked_ids = tracks.iter().map(|t| t.id.clone()).collect();
                         if index.is_none() {
@@ -834,7 +914,7 @@ impl TidalPlugin {
                         }
                     }
                     let played = self
-                        .begin_batch(tracks, shuffle, queue_only, index, true, cid.starts_with("mix:"), None)
+                        .begin_batch(tracks, shuffle, queue_only, index, true, cid.starts_with("mix:"), None, is_liked)
                         .await?;
                     let mut v = json!(played);
                     v["track"] = json!(played);
@@ -850,20 +930,18 @@ impl TidalPlugin {
                     shuffle = true;
                 }
                 if resolver::is_liked_query(&q_clean) {
-                    let tracks = self.tidal.get_favorite_tracks(500).await?;
+                    let tracks = self.tidal.get_all_favorite_tracks(false).await?;
                     if tracks.is_empty() {
                         return Err("В избранном Tidal нет треков".into());
                     }
-                    let count = tracks.len();
                     {
                         let mut st = self.state.lock().unwrap();
                         st.liked_ids = tracks.iter().map(|t| t.id.clone()).collect();
                     }
                     let do_shuffle = index.is_none() || shuffle;
                     let played = self
-                        .begin_batch(tracks, do_shuffle, queue_only, index, true, false, None)
+                        .begin_batch(tracks, do_shuffle, queue_only, index, true, false, None, true)
                         .await?;
-                    eprintln!("tidal: liked batch count={count} shuffle={do_shuffle} first={}", played.title);
                     let mut v = json!(played);
                     v["track"] = json!(played);
                     v["playlist"] = json!("Мне нравится");
@@ -881,8 +959,15 @@ impl TidalPlugin {
                 .await?
                 .ok_or_else(|| format!("Плейлист «{q}» не найден в Tidal"))?;
 
+                if res.is_liked {
+                    let mut st = self.state.lock().unwrap();
+                    st.liked_ids = res.tracks.iter().map(|t| t.id.clone()).collect();
+                    if index.is_none() {
+                        shuffle = true;
+                    }
+                }
                 let played = self
-                    .begin_batch(res.tracks, shuffle, queue_only, index, true, res.is_mix, None)
+                    .begin_batch(res.tracks, shuffle, queue_only, index, true, res.is_mix, None, res.is_liked)
                     .await?;
                 let mut v = json!(played);
                 v["track"] = json!(played);
@@ -1053,7 +1138,12 @@ impl TidalPlugin {
                     (id.clone(), st.is_playing(), id == st.track.id)
                 };
                 let _ = self.tidal.like_track(&id, false).await;
-                self.state.lock().unwrap().liked_ids.remove(&id);
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.liked_ids.remove(&id);
+                    st.queue.retain(|t| t.id != id);
+                    st.played.retain(|t| t.id != id);
+                }
                 let next_tr = if is_cur && was_playing {
                     self.advance_next(true).await.ok().flatten()
                 } else {
@@ -1166,7 +1256,8 @@ impl TidalPlugin {
             }
             "playlist_tracks" | "playlist_items" => {
                 let id = args["id"].as_str().unwrap_or("").trim();
-                let (title, tracks) = self.tidal.fetch_collection_tracks(id).await?;
+                let refresh = args["refresh"].as_bool() == Some(true);
+                let (title, tracks) = self.tidal.fetch_collection_tracks_with_refresh(id, refresh).await?;
                 self.ok_reply(json!({ "items": tracks, "tracks": tracks, "title": title }), None)
             }
             "queue_move" | "queue_remove" | "unqueue" | "queue_play" => {
@@ -1361,6 +1452,16 @@ impl TidalPlugin {
     }
 }
 
+fn shuffle_avoiding_recent(tracks: &mut [Track], avoid_ids: &HashSet<String>) {
+    let mut rng = rand::thread_rng();
+    tracks.shuffle(&mut rng);
+    if tracks.len() > 1 && avoid_ids.contains(&tracks[0].id) {
+        if let Some(pos) = tracks.iter().position(|t| !avoid_ids.contains(&t.id)) {
+            tracks.swap(0, pos);
+        }
+    }
+}
+
 fn apply_settings(st: &mut PlayerState, settings: &Map<String, Value>) {
     if let Some(q) = settings.get("quality").and_then(Value::as_str) {
         let u = q.trim().to_uppercase();
@@ -1470,4 +1571,31 @@ async fn main() -> std::io::Result<()> {
         Ok(Box::new(Wrapper(plugin)))
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shuffle_avoiding_recent_keeps_all_tracks_and_avoids_head_repeat() {
+        let make = |id: &str| Track {
+            id: id.into(),
+            title: id.into(),
+            ..Track::empty()
+        };
+        let mut avoid = HashSet::new();
+        avoid.insert("t0".into());
+        avoid.insert("t1".into());
+        avoid.insert("t2".into());
+
+        for _ in 0..40 {
+            let mut list: Vec<Track> = (0..10).map(|i| make(&format!("t{i}"))).collect();
+            shuffle_avoiding_recent(&mut list, &avoid);
+            assert_eq!(list.len(), 10);
+            assert!(!avoid.contains(&list[0].id), "unexpected recent head: {}", list[0].id);
+            let uniq: HashSet<String> = list.iter().map(|t| t.id.clone()).collect();
+            assert_eq!(uniq.len(), 10);
+        }
+    }
 }

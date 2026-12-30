@@ -1,4 +1,5 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use futures_util::stream::{self, StreamExt};
 use rand::seq::SliceRandom;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,30 @@ const AUTH_DEVICE_URL: &str = "https://auth.tidal.com/v1/oauth2/device_authoriza
 const AUTH_TOKEN_URL: &str = "https://auth.tidal.com/v1/oauth2/token";
 const CLIENT_VERSION: &str = "2024.10.1";
 const USER_AGENT: &str = "TIDAL_ANDROID/1039 okhttp/3.14.9";
+const MAX_COLLECTION_TRACKS: usize = 10_000;
+const FAV_CACHE_TTL: Duration = Duration::from_secs(600);
+
+fn effective_page_step(requested_limit: usize, returned_limit: Option<usize>, items_len: usize) -> usize {
+    returned_limit
+        .filter(|&n| n > 0 && n <= requested_limit)
+        .unwrap_or_else(|| {
+            if items_len > 0 {
+                items_len.min(requested_limit)
+            } else {
+                requested_limit
+            }
+        })
+        .max(1)
+}
+
+fn plan_remaining_offsets(total: usize, step: usize, max_items: usize) -> Vec<usize> {
+    let step = step.max(1);
+    let end = total.min(max_items);
+    if end <= step {
+        return Vec::new();
+    }
+    (step..end).step_by(step).collect()
+}
 
 pub fn now_secs() -> u64 {
     SystemTime::now()
@@ -407,6 +432,7 @@ pub struct TidalClient {
     http: Mutex<Client>,
     stream_http: Mutex<Client>,
     lib_cache: Mutex<Option<(Instant, LibraryData)>>,
+    fav_cache: Mutex<Option<(Instant, Vec<Track>)>>,
     refresh_lock: tokio::sync::Mutex<()>,
 }
 
@@ -429,6 +455,7 @@ impl TidalClient {
             http: Mutex::new(http),
             stream_http: Mutex::new(stream_http),
             lib_cache: Mutex::new(None),
+            fav_cache: Mutex::new(None),
             refresh_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -475,6 +502,7 @@ impl TidalClient {
     pub fn logout(&self) {
         *self.session.lock().unwrap() = SessionData::default();
         *self.lib_cache.lock().unwrap() = None;
+        *self.fav_cache.lock().unwrap() = None;
         let _ = std::fs::remove_file(&self.session_path);
     }
 
@@ -605,6 +633,7 @@ impl TidalClient {
         self.save_session(&data);
         *self.session.lock().unwrap() = data;
         *self.lib_cache.lock().unwrap() = None;
+        *self.fav_cache.lock().unwrap() = None;
         eprintln!("tidal: OAuth login succeeded");
         Ok(())
     }
@@ -809,25 +838,165 @@ impl TidalClient {
         Ok((title, tracks))
     }
 
+    async fn fetch_paginated_tracks(
+        &self,
+        path: &str,
+        extra_params: &[(&str, String)],
+        unwrap_item: bool,
+        max_items: usize,
+        label: &str,
+    ) -> Result<Vec<Track>, String> {
+        let t0 = Instant::now();
+        let max_items = max_items.clamp(1, MAX_COLLECTION_TRACKS);
+        let req_limit = max_items.min(100);
+
+        let mut p0: Vec<(&str, String)> = Vec::with_capacity(extra_params.len() + 2);
+        p0.extend_from_slice(extra_params);
+        p0.push(("limit", req_limit.to_string()));
+        p0.push(("offset", "0".to_string()));
+
+        let v0 = self.get_v1(path, &p0).await?;
+        let total = v0
+            .get("totalNumberOfItems")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let returned_limit = v0
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+
+        let parse_page = |v: &Value| -> (usize, Vec<Track>) {
+            let Some(items) = v.get("items").and_then(Value::as_array) else {
+                return (0, Vec::new());
+            };
+            let raw_len = items.len();
+            let parsed = items
+                .iter()
+                .filter_map(|row| {
+                    let obj = if unwrap_item {
+                        row.get("item").unwrap_or(row)
+                    } else {
+                        row
+                    };
+                    parse_track(obj)
+                })
+                .collect();
+            (raw_len, parsed)
+        };
+
+        let (first_items_len, first_tracks) = parse_page(&v0);
+        let step = effective_page_step(req_limit, returned_limit, first_items_len);
+
+        let mut all = Vec::new();
+        let mut seen = HashSet::new();
+        let append_unique = |all: &mut Vec<Track>, seen: &mut HashSet<String>, tracks: Vec<Track>| {
+            for tr in tracks {
+                if !tr.id.is_empty() && seen.insert(tr.id.clone()) {
+                    all.push(tr);
+                    if all.len() >= max_items {
+                        return true;
+                    }
+                }
+            }
+            all.len() >= max_items
+        };
+        let _ = append_unique(&mut all, &mut seen, first_tracks);
+
+        let mut page_count = 1usize;
+        let mut failed_pages = 0usize;
+
+        if let Some(t) = total {
+            let offsets = plan_remaining_offsets(t, step, max_items);
+            if !offsets.is_empty() {
+                page_count += offsets.len();
+                let extra_owned: Vec<(&str, String)> = extra_params.to_vec();
+                let mut fetched: Vec<(usize, Vec<Track>, bool)> = stream::iter(offsets)
+                    .map(|off| {
+                        let extra = extra_owned.clone();
+                        async move {
+                            let mut qp: Vec<(&str, String)> = Vec::with_capacity(extra.len() + 2);
+                            qp.extend_from_slice(&extra);
+                            qp.push(("limit", step.to_string()));
+                            qp.push(("offset", off.to_string()));
+
+                            let mut last_err = String::new();
+                            for attempt in 0..2 {
+                                match self.get_v1(path, &qp).await {
+                                    Ok(v) => {
+                                        let (_, tracks) = parse_page(&v);
+                                        return (off, tracks, false);
+                                    }
+                                    Err(e) => {
+                                        last_err = e;
+                                        if attempt == 0 {
+                                            tokio::time::sleep(Duration::from_millis(300)).await;
+                                        }
+                                    }
+                                }
+                            }
+                            eprintln!("tidal: page offset={off} failed for {label}: {last_err}");
+                            (off, Vec::new(), true)
+                        }
+                    })
+                    .buffer_unordered(5)
+                    .collect()
+                    .await;
+
+                fetched.sort_by_key(|(off, _, _)| *off);
+                for (_, tracks, failed) in fetched {
+                    if failed {
+                        failed_pages += 1;
+                    }
+                    if append_unique(&mut all, &mut seen, tracks) {
+                        break;
+                    }
+                }
+            }
+        } else if first_items_len > 0 {
+            let mut offset = step;
+            while all.len() < max_items && page_count < 100 {
+                let mut qp: Vec<(&str, String)> = Vec::with_capacity(extra_params.len() + 2);
+                qp.extend_from_slice(extra_params);
+                qp.push(("limit", step.to_string()));
+                qp.push(("offset", offset.to_string()));
+                let Ok(v) = self.get_v1(path, &qp).await else {
+                    failed_pages += 1;
+                    break;
+                };
+                page_count += 1;
+                let (raw_len, tracks) = parse_page(&v);
+                if raw_len == 0 {
+                    break;
+                }
+                if append_unique(&mut all, &mut seen, tracks) {
+                    break;
+                }
+                offset += step;
+            }
+        }
+
+        eprintln!(
+            "tidal: fetched {label} loaded={} total={total:?} step={step} pages={page_count} failed={failed_pages} in {} ms",
+            all.len(),
+            t0.elapsed().as_millis()
+        );
+        Ok(all)
+    }
+
     pub async fn get_playlist_tracks(&self, playlist_id: &str, limit: usize) -> Result<(String, Vec<Track>), String> {
         let pid = playlist_id.strip_prefix("playlist:").unwrap_or(playlist_id);
         let p_meta = format!("playlists/{pid}");
         let p_tr = format!("playlists/{pid}/tracks");
-        let q_tr = [("limit", limit.to_string())];
+        let max_items = if limit == 0 { MAX_COLLECTION_TRACKS } else { limit };
         let (meta_res, tr_res) = tokio::join!(
             self.get_v1(&p_meta, &[]),
-            self.get_v1(&p_tr, &q_tr)
+            self.fetch_paginated_tracks(&p_tr, &[], false, max_items, "playlist"),
         );
         let title = meta_res
             .ok()
             .and_then(|m| m["title"].as_str().map(str::to_string))
             .unwrap_or_default();
-        let v = tr_res?;
-        let tracks = v
-            .get("items")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(parse_track).collect())
-            .unwrap_or_default();
+        let tracks = tr_res?;
         Ok((title, tracks))
     }
 
@@ -913,47 +1082,39 @@ impl TidalClient {
         Ok((title, tracks))
     }
 
-    pub async fn get_favorite_tracks(&self, limit: usize) -> Result<Vec<Track>, String> {
-        let sess = self.refresh_if_needed(false).await?;
-        let target = limit.clamp(1, 500);
-        let page_size = target.min(100);
-        let mut all = Vec::new();
-        let mut seen = HashSet::new();
-        let mut offset = 0usize;
-        while all.len() < target {
-            let v = self
-                .get_v1(
-                    &format!("users/{}/favorites/tracks", sess.user_id),
-                    &[("limit", page_size.to_string()), ("offset", offset.to_string())],
-                )
-                .await?;
-            let total = v
-                .get("totalNumberOfItems")
-                .and_then(Value::as_u64)
-                .map(|n| n as usize);
-            let Some(items) = v.get("items").and_then(Value::as_array) else {
-                break;
-            };
-            if items.is_empty() {
-                break;
-            }
-            for row in items {
-                if let Some(tr) = parse_track(row.get("item").unwrap_or(row))
-                    && !tr.id.is_empty()
-                    && seen.insert(tr.id.clone())
-                {
-                    all.push(tr);
-                    if all.len() >= target {
-                        break;
-                    }
-                }
-            }
-            offset += items.len();
-            if items.len() < page_size || total.is_some_and(|t| offset >= t) {
-                break;
-            }
+    pub async fn get_all_favorite_tracks(&self, refresh: bool) -> Result<Vec<Track>, String> {
+        if !refresh
+            && let Some((at, cached)) = self.fav_cache.lock().unwrap().as_ref()
+            && at.elapsed() < FAV_CACHE_TTL
+        {
+            return Ok(cached.clone());
         }
-        Ok(all)
+        let sess = self.refresh_if_needed(false).await?;
+        let path = format!("users/{}/favorites/tracks", sess.user_id);
+        let ordered_params = [("order", "DATE".into()), ("orderDirection", "DESC".into())];
+        let tracks = match self
+            .fetch_paginated_tracks(&path, &ordered_params, true, MAX_COLLECTION_TRACKS, "favorites")
+            .await
+        {
+            Ok(t) => t,
+            Err(e) if e.contains("HTTP 400") => {
+                eprintln!("tidal: favorites order=DATE returned 400, retrying without order params");
+                self.fetch_paginated_tracks(&path, &[], true, MAX_COLLECTION_TRACKS, "favorites")
+                    .await?
+            }
+            Err(e) => return Err(e),
+        };
+        *self.fav_cache.lock().unwrap() = Some((Instant::now(), tracks.clone()));
+        Ok(tracks)
+    }
+
+    #[allow(dead_code)]
+    pub async fn get_favorite_tracks(&self, limit: usize) -> Result<Vec<Track>, String> {
+        let mut tracks = self.get_all_favorite_tracks(false).await?;
+        if limit > 0 && tracks.len() > limit {
+            tracks.truncate(limit);
+        }
+        Ok(tracks)
     }
 
     pub async fn like_track(&self, track_id: &str, liked: bool) -> Result<(), String> {
@@ -978,6 +1139,7 @@ impl TidalClient {
             .await?;
         }
         *self.lib_cache.lock().unwrap() = None;
+        *self.fav_cache.lock().unwrap() = None;
         Ok(())
     }
 
@@ -992,8 +1154,6 @@ impl TidalClient {
         let sess = self.refresh_if_needed(false).await?;
         let uid = sess.user_id.clone();
 
-        let p_fav_tr = format!("users/{uid}/favorites/tracks");
-        let q_200 = [("limit", "200".to_string())];
         let q_mix = [("deviceType", "BROWSER".to_string()), ("locale", "en_US".to_string())];
         let p_user_pls = format!("users/{uid}/playlists");
         let q_50 = [("limit", "50".to_string())];
@@ -1009,7 +1169,7 @@ impl TidalClient {
         let p_fav_arts = format!("users/{uid}/favorites/artists");
 
         let (fav_tracks_r, mixes_r, user_pls_r, fav_pls_r, fav_albs_r, fav_arts_r) = tokio::join!(
-            self.get_v1(&p_fav_tr, &q_200),
+            self.get_all_favorite_tracks(refresh),
             self.get_v1("pages/my_collection_my_mixes", &q_mix),
             self.get_v1(&p_user_pls, &q_50),
             self.get_v2("my-collection/playlists/folders", &q_v2_pls),
@@ -1017,20 +1177,10 @@ impl TidalClient {
             self.get_v1(&p_fav_arts, &q_50),
         );
 
-        let mut liked_ids = Vec::new();
-        if let Ok(v) = fav_tracks_r
-            && let Some(arr) = v.get("items").and_then(Value::as_array)
-        {
-            for row in arr {
-                let item = row.get("item").unwrap_or(row);
-                if let Some(id) = item.get("id") {
-                    let s = id.to_string().trim_matches('"').to_string();
-                    if !s.is_empty() {
-                        liked_ids.push(s);
-                    }
-                }
-            }
-        }
+        let liked_ids: Vec<String> = match fav_tracks_r {
+            Ok(tracks) => tracks.into_iter().map(|t| t.id).collect(),
+            Err(_) => Vec::new(),
+        };
 
         let mut playlists = Vec::new();
         if !liked_ids.is_empty() {
@@ -1127,9 +1277,13 @@ impl TidalClient {
     }
 
     pub async fn fetch_collection_tracks(&self, cid: &str) -> Result<(String, Vec<Track>), String> {
+        self.fetch_collection_tracks_with_refresh(cid, false).await
+    }
+
+    pub async fn fetch_collection_tracks_with_refresh(&self, cid: &str, refresh: bool) -> Result<(String, Vec<Track>), String> {
         let cid = cid.trim();
         if cid == "liked" {
-            let tracks = self.get_favorite_tracks(500).await?;
+            let tracks = self.get_all_favorite_tracks(refresh).await?;
             Ok(("Мне нравится".into(), tracks))
         } else if cid.starts_with("mix:") {
             self.get_mix_tracks(cid).await
@@ -1138,7 +1292,7 @@ impl TidalClient {
         } else if cid.starts_with("artist:") {
             self.get_artist_top_tracks(cid, 40).await
         } else {
-            self.get_playlist_tracks(cid, 100).await
+            self.get_playlist_tracks(cid, MAX_COLLECTION_TRACKS).await
         }
     }
 
@@ -1156,7 +1310,7 @@ impl TidalClient {
                 }
             }
         }
-        if let Ok(mut favs) = self.get_favorite_tracks(50).await
+        if let Ok(mut favs) = self.get_all_favorite_tracks(false).await
             && !favs.is_empty()
         {
             let mut rng = rand::thread_rng();
@@ -1323,4 +1477,31 @@ fn parse_dash_mpd(xml: &str) -> Result<StreamPlan, String> {
         mime_type,
         codecs,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{effective_page_step, plan_remaining_offsets};
+
+    #[test]
+    fn pagination_does_not_stop_when_page_one_has_unavailable_tracks() {
+        // Tidal returned limit=100, total=350, only 98 playable items on page 1.
+        let step = effective_page_step(100, Some(100), 98);
+        assert_eq!(step, 100);
+        assert_eq!(plan_remaining_offsets(350, step, 10_000), vec![100, 200, 300]);
+
+        // Server caps returned limit to 50.
+        let capped_step = effective_page_step(100, Some(50), 49);
+        assert_eq!(capped_step, 50);
+        assert_eq!(plan_remaining_offsets(180, capped_step, 10_000), vec![50, 100, 150]);
+
+        // Large library > 500 tracks loads past the old 500 cap.
+        let big = plan_remaining_offsets(1200, 100, 10_000);
+        assert_eq!(big.len(), 11);
+        assert_eq!(*big.last().unwrap(), 1100);
+
+        // Fallback when server omits `limit`.
+        assert_eq!(effective_page_step(100, None, 98), 98);
+        assert!(plan_remaining_offsets(98, 100, 10_000).is_empty());
+    }
 }
