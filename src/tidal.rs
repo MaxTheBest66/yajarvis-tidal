@@ -5,11 +5,28 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+/// Parses `GET users/{uid}/favorites/ids` → set of liked track IDs.
+/// Returns `None` when the response has no recognizable track list.
+pub fn parse_favorite_track_ids(v: &Value) -> Option<HashSet<String>> {
+    let arr = ["TRACK", "TRACKS", "track", "tracks"]
+        .iter()
+        .find_map(|k| v.get(*k).and_then(Value::as_array))?;
+    Some(
+        arr.iter()
+            .filter_map(|id| match id {
+                Value::Number(n) => Some(n.to_string()),
+                Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                _ => None,
+            })
+            .collect(),
+    )
+}
 
 pub const CLIENT_ID: &str = "fX2JxdmntZWK0ixT";
 pub const CLIENT_SECRET: &str = "1Nn9AfDAjxrgJFJbKNWLeAyKGVGmINuXPPLHVXAvxAg=";
@@ -21,6 +38,12 @@ const CLIENT_VERSION: &str = "2024.10.1";
 const USER_AGENT: &str = "TIDAL_ANDROID/1039 okhttp/3.14.9";
 const MAX_COLLECTION_TRACKS: usize = 10_000;
 const FAV_CACHE_TTL: Duration = Duration::from_secs(600);
+const STREAM_CACHE_TTL: Duration = Duration::from_secs(900);
+const STREAM_CACHE_MAX: usize = 64;
+
+fn parse_retry_after_secs(val: Option<&str>) -> Option<u64> {
+    val?.trim().parse::<u64>().ok()
+}
 
 fn effective_page_step(requested_limit: usize, returned_limit: Option<usize>, items_len: usize) -> usize {
     returned_limit
@@ -433,6 +456,10 @@ pub struct TidalClient {
     stream_http: Mutex<Client>,
     lib_cache: Mutex<Option<(Instant, LibraryData)>>,
     fav_cache: Mutex<Option<(Instant, Vec<Track>)>>,
+    fav_fetch_lock: tokio::sync::Mutex<()>,
+    fav_ids_unsupported: AtomicBool,
+    rate_limit_until: Mutex<Option<Instant>>,
+    stream_cache: Mutex<HashMap<(String, String), (Instant, StreamPlan)>>,
     refresh_lock: tokio::sync::Mutex<()>,
 }
 
@@ -456,6 +483,10 @@ impl TidalClient {
             stream_http: Mutex::new(stream_http),
             lib_cache: Mutex::new(None),
             fav_cache: Mutex::new(None),
+            fav_fetch_lock: tokio::sync::Mutex::new(()),
+            fav_ids_unsupported: AtomicBool::new(false),
+            rate_limit_until: Mutex::new(None),
+            stream_cache: Mutex::new(HashMap::new()),
             refresh_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -503,6 +534,8 @@ impl TidalClient {
         *self.session.lock().unwrap() = SessionData::default();
         *self.lib_cache.lock().unwrap() = None;
         *self.fav_cache.lock().unwrap() = None;
+        *self.rate_limit_until.lock().unwrap() = None;
+        self.stream_cache.lock().unwrap().clear();
         let _ = std::fs::remove_file(&self.session_path);
     }
 
@@ -634,6 +667,8 @@ impl TidalClient {
         *self.session.lock().unwrap() = data;
         *self.lib_cache.lock().unwrap() = None;
         *self.fav_cache.lock().unwrap() = None;
+        *self.rate_limit_until.lock().unwrap() = None;
+        self.stream_cache.lock().unwrap().clear();
         eprintln!("tidal: OAuth login succeeded");
         Ok(())
     }
@@ -697,8 +732,35 @@ impl TidalClient {
         params: &[(&str, String)],
         form: Option<&[(&str, String)]>,
     ) -> Result<Value, String> {
-        for attempt in 0..2 {
-            let sess = self.refresh_if_needed(attempt == 1).await?;
+        let mut refreshed_auth = false;
+        let mut retried_429 = false;
+        for _attempt in 0..3 {
+            let cooldown_wait = {
+                let mut rl = self.rate_limit_until.lock().unwrap();
+                if let Some(until) = *rl {
+                    let now = Instant::now();
+                    if until > now {
+                        Some(until - now)
+                    } else {
+                        *rl = None;
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(rem) = cooldown_wait {
+                if rem <= Duration::from_secs(4) {
+                    tokio::time::sleep(rem).await;
+                } else {
+                    return Err(format!(
+                        "Tidal HTTP 429: слишком много запросов, подождите {} с",
+                        rem.as_secs().max(1)
+                    ));
+                }
+            }
+
+            let sess = self.refresh_if_needed(refreshed_auth).await?;
             let url = format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/'));
             let mut qp: Vec<(&str, String)> = vec![("countryCode", sess.country_code.clone())];
             if !sess.session_id.is_empty() {
@@ -721,8 +783,30 @@ impl TidalClient {
                 .await
                 .map_err(|e| format!("Ошибка сети Tidal: {e}"))?;
             let status = resp.status();
-            if status.as_u16() == 401 && attempt == 0 {
+            if status.as_u16() == 401 && !refreshed_auth {
+                refreshed_auth = true;
                 continue;
+            }
+            if status.as_u16() == 429 {
+                let retry_after = parse_retry_after_secs(
+                    resp.headers().get("retry-after").and_then(|h| h.to_str().ok()),
+                );
+                eprintln!(
+                    "tidal: HTTP 429 on {path} (retry_after={retry_after:?}s, retried={retried_429})"
+                );
+                if !retried_429 && retry_after.unwrap_or(3) <= 5 {
+                    retried_429 = true;
+                    let wait = Duration::from_secs(retry_after.unwrap_or(3).clamp(1, 5));
+                    *self.rate_limit_until.lock().unwrap() = Some(Instant::now() + wait);
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+                let cooldown = retry_after.unwrap_or(10).clamp(5, 30);
+                *self.rate_limit_until.lock().unwrap() =
+                    Some(Instant::now() + Duration::from_secs(cooldown));
+                return Err(format!(
+                    "Tidal HTTP 429: слишком много запросов, подождите {cooldown} с"
+                ));
             }
             let text = resp.text().await.unwrap_or_default();
             if !status.is_success() {
@@ -732,6 +816,7 @@ impl TidalClient {
                     text.chars().take(160).collect::<String>()
                 ));
             }
+            *self.rate_limit_until.lock().unwrap() = None;
             if text.trim().is_empty() {
                 return Ok(Value::Null);
             }
@@ -927,7 +1012,11 @@ impl TidalClient {
                                         return (off, tracks, false);
                                     }
                                     Err(e) => {
+                                        let is_429 = e.contains("429");
                                         last_err = e;
+                                        if is_429 {
+                                            break;
+                                        }
                                         if attempt == 0 {
                                             tokio::time::sleep(Duration::from_millis(300)).await;
                                         }
@@ -938,7 +1027,7 @@ impl TidalClient {
                             (off, Vec::new(), true)
                         }
                     })
-                    .buffer_unordered(5)
+                    .buffer_unordered(2)
                     .collect()
                     .await;
 
@@ -1089,6 +1178,13 @@ impl TidalClient {
         {
             return Ok(cached.clone());
         }
+        let _guard = self.fav_fetch_lock.lock().await;
+        if !refresh
+            && let Some((at, cached)) = self.fav_cache.lock().unwrap().as_ref()
+            && at.elapsed() < FAV_CACHE_TTL
+        {
+            return Ok(cached.clone());
+        }
         let sess = self.refresh_if_needed(false).await?;
         let path = format!("users/{}/favorites/tracks", sess.user_id);
         let ordered_params = [("order", "DATE".into()), ("orderDirection", "DESC".into())];
@@ -1106,6 +1202,31 @@ impl TidalClient {
         };
         *self.fav_cache.lock().unwrap() = Some((Instant::now(), tracks.clone()));
         Ok(tracks)
+    }
+
+    /// Liked track IDs. Tries the single lightweight `favorites/ids` request first;
+    /// if Tidal does not support it, falls back to the (cached, coalesced) paginated list.
+    pub async fn get_favorite_track_ids(&self) -> Result<HashSet<String>, String> {
+        if !self.fav_ids_unsupported.load(Ordering::Relaxed) {
+            let sess = self.refresh_if_needed(false).await?;
+            match self.get_v1(&format!("users/{}/favorites/ids", sess.user_id), &[]).await {
+                Ok(v) => {
+                    if let Some(ids) = parse_favorite_track_ids(&v) {
+                        eprintln!("tidal: favorites/ids -> {} liked tracks (1 request)", ids.len());
+                        return Ok(ids);
+                    }
+                    eprintln!("tidal: favorites/ids unexpected shape, using paginated favorites");
+                    self.fav_ids_unsupported.store(true, Ordering::Relaxed);
+                }
+                Err(e) if e.contains("429") => return Err(e),
+                Err(e) => {
+                    eprintln!("tidal: favorites/ids unsupported ({e}), using paginated favorites");
+                    self.fav_ids_unsupported.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        let tracks = self.get_all_favorite_tracks(false).await?;
+        Ok(tracks.into_iter().map(|t| t.id).collect())
     }
 
     #[allow(dead_code)]
@@ -1168,11 +1289,13 @@ impl TidalClient {
         let p_fav_albs = format!("users/{uid}/favorites/albums");
         let p_fav_arts = format!("users/{uid}/favorites/artists");
 
-        let (fav_tracks_r, mixes_r, user_pls_r, fav_pls_r, fav_albs_r, fav_arts_r) = tokio::join!(
-            self.get_all_favorite_tracks(refresh),
+        let fav_tracks_r = self.get_all_favorite_tracks(refresh).await;
+        let (mixes_r, user_pls_r, fav_pls_r) = tokio::join!(
             self.get_v1("pages/my_collection_my_mixes", &q_mix),
             self.get_v1(&p_user_pls, &q_50),
             self.get_v2("my-collection/playlists/folders", &q_v2_pls),
+        );
+        let (fav_albs_r, fav_arts_r) = tokio::join!(
             self.get_v1(&p_fav_albs, &q_50),
             self.get_v1(&p_fav_arts, &q_50),
         );
@@ -1322,7 +1445,47 @@ impl TidalClient {
         Ok(("Tidal".into(), sr.tracks))
     }
 
+    pub fn has_cached_stream_plan(&self, track_id: &str, quality: &str) -> bool {
+        let key = (track_id.to_string(), quality.to_uppercase());
+        let cache = self.stream_cache.lock().unwrap();
+        cache
+            .get(&key)
+            .is_some_and(|(at, _)| at.elapsed() < STREAM_CACHE_TTL)
+    }
+
+    fn cache_stream_plan(&self, track_id: &str, quality: &str, plan: &StreamPlan) {
+        let key = (track_id.to_string(), quality.to_uppercase());
+        let mut cache = self.stream_cache.lock().unwrap();
+        cache.retain(|_, (at, _)| at.elapsed() < STREAM_CACHE_TTL);
+        if cache.len() >= STREAM_CACHE_MAX && !cache.contains_key(&key) {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+            }
+        }
+        cache.insert(key, (Instant::now(), plan.clone()));
+    }
+
+    pub async fn get_stream_plan_fresh(&self, track_id: &str, quality: &str) -> Result<StreamPlan, String> {
+        let key = (track_id.to_string(), quality.to_uppercase());
+        self.stream_cache.lock().unwrap().remove(&key);
+        self.fetch_stream_plan(track_id, quality).await
+    }
+
     pub async fn get_stream_plan(&self, track_id: &str, quality: &str) -> Result<StreamPlan, String> {
+        let key = (track_id.to_string(), quality.to_uppercase());
+        if let Some((at, plan)) = self.stream_cache.lock().unwrap().get(&key)
+            && at.elapsed() < STREAM_CACHE_TTL
+        {
+            return Ok(plan.clone());
+        }
+        self.fetch_stream_plan(track_id, quality).await
+    }
+
+    async fn fetch_stream_plan(&self, track_id: &str, quality: &str) -> Result<StreamPlan, String> {
         let candidates: Vec<&str> = match quality.to_uppercase().as_str() {
             "HIGH" => vec!["HIGH", "LOW"],
             "LOW" => vec!["LOW"],
@@ -1343,6 +1506,9 @@ impl TidalClient {
                 .await;
             let v = match res {
                 Ok(v) => v,
+                Err(e) if e.contains("429") => {
+                    return Err(format!("Не удалось получить аудиопоток Tidal: {e}"));
+                }
                 Err(e) => {
                     last_err = e;
                     continue;
@@ -1368,11 +1534,13 @@ impl TidalClient {
                         let mtype = mv["mimeType"].as_str().unwrap_or("").to_string();
                         let codecs = mv["codecs"].as_str().unwrap_or("").to_string();
                         eprintln!("tidal: track {track_id} ({q}) -> BTS {mtype} ({codecs})");
-                        return Ok(StreamPlan::DirectUrl {
+                        let plan = StreamPlan::DirectUrl {
                             url: url.to_string(),
                             mime_type: mtype,
                             codecs,
-                        });
+                        };
+                        self.cache_stream_plan(track_id, quality, &plan);
+                        return Ok(plan);
                     }
                 }
             } else if mime.contains("dash+xml") {
@@ -1380,6 +1548,7 @@ impl TidalClient {
                 match parse_dash_mpd(&xml) {
                     Ok(plan) => {
                         eprintln!("tidal: track {track_id} ({q}) -> DASH MPD");
+                        self.cache_stream_plan(track_id, quality, &plan);
                         return Ok(plan);
                     }
                     Err(e) => {
@@ -1503,5 +1672,51 @@ mod tests {
         // Fallback when server omits `limit`.
         assert_eq!(effective_page_step(100, None, 98), 98);
         assert!(plan_remaining_offsets(98, 100, 10_000).is_empty());
+    }
+
+    #[test]
+    fn parse_favorite_track_ids_handles_numbers_strings_and_bad_shape() {
+        use super::parse_favorite_track_ids;
+        let v = serde_json::json!({"TRACK": [123, "456", "", null], "ALBUM": [1]});
+        let ids = parse_favorite_track_ids(&v).unwrap();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains("123") && ids.contains("456"));
+        assert!(parse_favorite_track_ids(&serde_json::json!({"TRACK": []})).unwrap().is_empty());
+        assert!(parse_favorite_track_ids(&serde_json::json!({"items": []})).is_none());
+    }
+
+    #[test]
+    fn parse_retry_after_secs_handles_numeric_and_invalid() {
+        use super::parse_retry_after_secs;
+        assert_eq!(parse_retry_after_secs(Some("7")), Some(7));
+        assert_eq!(parse_retry_after_secs(Some(" 12 ")), Some(12));
+        assert_eq!(parse_retry_after_secs(Some("0")), Some(0));
+        assert_eq!(parse_retry_after_secs(Some("invalid")), None);
+        assert_eq!(parse_retry_after_secs(Some("-3")), None);
+        assert_eq!(parse_retry_after_secs(None), None);
+    }
+
+    #[test]
+    fn stream_plan_cache_hits_and_evicts() {
+        use super::{STREAM_CACHE_MAX, StreamPlan, TidalClient};
+        let client = TidalClient::new(
+            std::env::temp_dir().join("yajarvis-tidal-cache-test-none.json"),
+            String::new(),
+        )
+        .unwrap();
+        let mk_plan = |i: usize| StreamPlan::DirectUrl {
+            url: format!("https://example.com/{i}.mp4"),
+            mime_type: "audio/mp4".into(),
+            codecs: "mp4a.40.2".into(),
+        };
+        assert!(!client.has_cached_stream_plan("1", "LOSSLESS"));
+        client.cache_stream_plan("1", "lossless", &mk_plan(1));
+        assert!(client.has_cached_stream_plan("1", "LOSSLESS"));
+        for i in 2..=(STREAM_CACHE_MAX + 5) {
+            client.cache_stream_plan(&i.to_string(), "LOSSLESS", &mk_plan(i));
+        }
+        assert!(client.stream_cache.lock().unwrap().len() <= STREAM_CACHE_MAX);
+        assert!(!client.has_cached_stream_plan("1", "LOSSLESS"));
+        assert!(client.has_cached_stream_plan(&(STREAM_CACHE_MAX + 5).to_string(), "LOSSLESS"));
     }
 }

@@ -282,7 +282,7 @@ impl HttpSeekableSource {
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => Err("cancelled".to_string()),
-                        r = tokio::time::timeout(Duration::from_secs(10), tidal.get_stream_plan(&track_id, &quality)) => {
+                        r = tokio::time::timeout(Duration::from_secs(10), tidal.get_stream_plan_fresh(&track_id, &quality)) => {
                             r.map_err(|_| "timeout".to_string())?
                         }
                     }
@@ -1104,6 +1104,7 @@ pub struct AudioPlayer {
     active: tokio::sync::Mutex<Option<ActiveJob>>,
     /// Lock-free mirror for synchronous `Plugin::stop()` shutdown hook.
     sync_cancel: Mutex<Option<(CancelToken, Arc<AtomicU32>)>>,
+    last_api_start: Arc<Mutex<Option<Instant>>>,
 }
 
 impl AudioPlayer {
@@ -1116,7 +1117,12 @@ impl AudioPlayer {
             dialog_notify: Arc::new(Notify::new()),
             active: tokio::sync::Mutex::new(None),
             sync_cancel: Mutex::new(None),
+            last_api_start: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
     }
 
     /// Tracks YaJarvis dialog lifecycle (`events` permission) so music waits for assistant speech to finish.
@@ -1228,13 +1234,21 @@ impl AudioPlayer {
         start_sec: f64,
         on_progress: Arc<dyn Fn(u64, f64) + Send + Sync>,
         on_done: Arc<dyn Fn(u64, PlaybackDone) + Send + Sync>,
-    ) {
+    ) -> bool {
         let mut active_guard = self.active.lock().await;
         // Abort if a newer stop/start already bumped generation while we waited
         if self.generation.load(Ordering::SeqCst) != my_gen {
-            return;
+            return false;
         }
         self.pos_ms.store((start_sec.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
+
+        let needs_debounce = !tidal.has_cached_stream_plan(&track.id, &quality)
+            && self
+                .last_api_start
+                .lock()
+                .unwrap()
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(1200));
+        let last_api_start_bg = self.last_api_start.clone();
 
         let cancel = CancelToken::new();
         let aplay_pid = Arc::new(AtomicU32::new(0));
@@ -1249,6 +1263,20 @@ impl AudioPlayer {
 
         let handle = tokio::spawn(async move {
             let started_at = Instant::now();
+            if needs_debounce {
+                let cancelled = tokio::select! {
+                    biased;
+                    _ = cancel_bg.cancelled() => true,
+                    _ = tokio::time::sleep(Duration::from_millis(350)) => false,
+                };
+                if cancelled {
+                    on_done(my_gen, PlaybackDone::Cancelled);
+                    return;
+                }
+            }
+            if !tidal.has_cached_stream_plan(&track.id, &quality) {
+                *last_api_start_bg.lock().unwrap() = Some(Instant::now());
+            }
             // 1. Fetch stream manifest (cancellable)
             let plan = tokio::select! {
                 biased;
@@ -1428,16 +1456,24 @@ impl AudioPlayer {
             let mut prebuf: Vec<Vec<f32>> = Vec::with_capacity(PREBUFFER_CHUNKS);
             let mut producer_eof = false;
 
+            let mut prebuf_err: Option<String> = None;
             while prebuf.len() < PREBUFFER_CHUNKS {
                 let next = tokio::select! {
                     biased;
                     _ = cancel_bg.cancelled() => {
                         drop(rx);
-                        let _ = producer.await;
+                        let _ = tokio::time::timeout(Duration::from_millis(150), producer).await;
                         on_done(my_gen, PlaybackDone::Cancelled);
                         return;
                     }
-                    c = rx.recv() => c,
+                    c = tokio::time::timeout(Duration::from_secs(15), rx.recv()) => match c {
+                        Ok(item) => item,
+                        Err(_) => {
+                            eprintln!("tidal: prebuffer timeout (15s) for track {}", track.id);
+                            prebuf_err = Some("Таймаут загрузки трека Tidal (15 с)".into());
+                            break;
+                        }
+                    },
                 };
                 match next {
                     Some(chunk) => prebuf.push(chunk),
@@ -1446,6 +1482,13 @@ impl AudioPlayer {
                         break;
                     }
                 }
+            }
+            if let Some(err) = prebuf_err {
+                cancel_bg.cancel();
+                drop(rx);
+                let _ = tokio::time::timeout(Duration::from_millis(200), producer).await;
+                on_done(my_gen, PlaybackDone::Error(err));
+                return;
             }
             eprintln!(
                 "tidal: prebuffered {} chunks in {} ms",
@@ -1716,6 +1759,7 @@ impl AudioPlayer {
             aplay_pid,
             handle,
         });
+        true
     }
 }
 

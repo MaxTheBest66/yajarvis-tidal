@@ -9,8 +9,13 @@ use std::{
     collections::{HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+/// How long a fetched liked-IDs set is trusted before re-checking Tidal.
+const LIKED_TTL: Duration = Duration::from_secs(15 * 60);
+/// Back-off after a failed liked-IDs fetch (e.g. 429), so skipping never hammers Tidal.
+const LIKED_RETRY: Duration = Duration::from_secs(90);
 use tidal::{TidalClient, Track, now_ms};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +41,8 @@ struct PlayerState {
     played: Vec<Track>,
     history: Vec<Track>,
     liked_ids: HashSet<String>,
+    liked_loaded_at: Option<Instant>,
+    liked_failed_at: Option<Instant>,
     radio: bool,
     wave_mode: bool,
     playlist: bool,
@@ -64,6 +71,8 @@ impl Default for PlayerState {
             played: Vec::new(),
             history: Vec::new(),
             liked_ids: HashSet::new(),
+            liked_loaded_at: None,
+            liked_failed_at: None,
             radio: true,
             wave_mode: false,
             playlist: false,
@@ -86,6 +95,20 @@ impl PlayerState {
         self.phase != Phase::Idle && !self.track.id.is_empty()
     }
 
+    fn liked_fresh(&self) -> bool {
+        self.liked_loaded_at.is_some_and(|at| at.elapsed() < LIKED_TTL)
+    }
+
+    fn set_liked_ids(&mut self, ids: impl IntoIterator<Item = String>) {
+        self.liked_ids = ids.into_iter().collect();
+        self.liked_loaded_at = Some(Instant::now());
+        self.liked_failed_at = None;
+    }
+
+    fn current_liked(&self) -> bool {
+        !self.track.id.is_empty() && self.liked_ids.contains(&self.track.id)
+    }
+
     fn remote_state(&self, pcm_released: Option<bool>) -> Value {
         let active = self.is_active();
         let status = match self.phase {
@@ -99,6 +122,12 @@ impl PlayerState {
             Phase::Loading => format!("Загружаю Tidal: «{}»", self.track.title),
             Phase::Paused => format!("На паузе «{}»", self.track.title),
             Phase::Playing => format!("Играет «{}»", self.track.title),
+        };
+        // The assistant learns about the like from the status ("что играет").
+        let status = if matches!(self.phase, Phase::Playing | Phase::Paused) && self.current_liked() {
+            format!("{status} (лайк уже стоит, трек в «Мне нравится»)")
+        } else {
+            status
         };
         let dur = if active {
             if self.dur > 0.0 { self.dur } else { self.track.duration }
@@ -191,9 +220,46 @@ struct TidalPlugin {
     state: Arc<Mutex<PlayerState>>,
     state_tx: tokio::sync::watch::Sender<Option<Value>>,
     history_path: PathBuf,
+    liked_lock: tokio::sync::Mutex<()>,
 }
 
 impl TidalPlugin {
+    /// Makes sure liked IDs are known: at most one lightweight request per TTL,
+    /// coalesced, with back-off after errors. Returns true if the set is loaded.
+    async fn ensure_liked_ids(self: &Arc<Self>) -> bool {
+        let need = |st: &PlayerState| {
+            !st.liked_fresh() && st.liked_failed_at.is_none_or(|at| at.elapsed() >= LIKED_RETRY)
+        };
+        {
+            let st = self.state.lock().unwrap();
+            if !need(&st) {
+                return st.liked_loaded_at.is_some();
+            }
+        }
+        let _guard = self.liked_lock.lock().await;
+        {
+            let st = self.state.lock().unwrap();
+            if !need(&st) {
+                return st.liked_loaded_at.is_some();
+            }
+        }
+        if !self.tidal.session().is_logged_in() {
+            return false;
+        }
+        match self.tidal.get_favorite_track_ids().await {
+            Ok(ids) => {
+                self.state.lock().unwrap().set_liked_ids(ids);
+                true
+            }
+            Err(e) => {
+                eprintln!("tidal: liked ids check failed: {e}");
+                let mut st = self.state.lock().unwrap();
+                st.liked_failed_at = Some(Instant::now());
+                st.liked_loaded_at.is_some()
+            }
+        }
+    }
+
     fn new(settings: &Map<String, Value>, host: HostLink) -> Result<Arc<Self>, String> {
         let data_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let session_path = data_dir.join("session.json");
@@ -228,6 +294,7 @@ impl TidalPlugin {
             state: Arc::new(Mutex::new(st)),
             state_tx,
             history_path,
+            liked_lock: tokio::sync::Mutex::new(()),
         }))
     }
 
@@ -255,16 +322,18 @@ impl TidalPlugin {
         let new_gen = self.audio.stop_and_wait().await;
         let final_pos = self.audio.pos_sec();
         let mut st = self.state.lock().unwrap();
-        st.generation = new_gen;
-        if pause_only && !st.track.id.is_empty() {
-            st.pos = final_pos.max(st.pos);
-            st.phase = Phase::Paused;
-        } else {
-            st.phase = Phase::Idle;
-            st.pos = 0.0;
-            st.dur = 0.0;
+        if self.audio.current_generation() == new_gen {
+            st.generation = new_gen;
+            if pause_only && !st.track.id.is_empty() {
+                st.pos = final_pos.max(st.pos);
+                st.phase = Phase::Paused;
+            } else {
+                st.phase = Phase::Idle;
+                st.pos = 0.0;
+                st.dur = 0.0;
+            }
+            let _ = self.state_tx.send(Some(st.remote_state(None)));
         }
-        let _ = self.state_tx.send(Some(st.remote_state(None)));
     }
 
     fn halt_sync(self: &Arc<Self>) {
@@ -294,6 +363,9 @@ impl TidalPlugin {
         let gen_id = self.audio.stop_and_wait().await;
         let quality = {
             let mut st = self.state.lock().unwrap();
+            if self.audio.current_generation() != gen_id {
+                return tr;
+            }
             let same_track = !tr.id.is_empty() && st.track.id == tr.id;
             if !is_retry && !same_track {
                 st.track_retries = 0;
@@ -307,6 +379,27 @@ impl TidalPlugin {
             st.push_history(&tr, &self.history_path);
             st.quality.clone()
         };
+
+        // Like check before the track starts: from cache, or one background request per TTL.
+        {
+            let me = self.clone();
+            let tid = tr.id.clone();
+            tokio::spawn(async move {
+                let fresh_before = me.state.lock().unwrap().liked_fresh();
+                if me.ensure_liked_ids().await {
+                    let (liked, same) = {
+                        let st = me.state.lock().unwrap();
+                        (st.liked_ids.contains(&tid), st.track.id == tid)
+                    };
+                    if same {
+                        eprintln!("tidal: like check track={tid} liked={liked}");
+                        if !fresh_before {
+                            me.push_state();
+                        }
+                    }
+                }
+            });
+        }
 
         let me_prog = self.clone();
         let on_progress = Arc::new(move |gen_id: u64, pos_sec: f64| {
@@ -346,6 +439,16 @@ impl TidalPlugin {
                     }
                     PlaybackDone::Error(err) => {
                         eprintln!("tidal playback error: {err}");
+                        if err.contains("429") {
+                            let mut st = me.state.lock().unwrap();
+                            if st.generation == gen_id {
+                                st.error = err;
+                                st.phase = Phase::Idle;
+                            }
+                            drop(st);
+                            me.push_state();
+                            return;
+                        }
                         let retry_same = {
                             let mut st = me.state.lock().unwrap();
                             if st.generation != gen_id {
@@ -385,7 +488,8 @@ impl TidalPlugin {
             });
         });
 
-        self.audio
+        let started = self
+            .audio
             .start_with_gen(
                 gen_id,
                 self.tidal.clone(),
@@ -397,7 +501,14 @@ impl TidalPlugin {
                 on_done,
             )
             .await;
-        self.push_state();
+        if started {
+            self.push_state();
+        } else {
+            let mut st = self.state.lock().unwrap();
+            if st.generation == gen_id && st.phase == Phase::Loading {
+                st.phase = Phase::Idle;
+            }
+        }
         tr
         })
     }
@@ -595,7 +706,8 @@ impl TidalPlugin {
                 let first = refill.remove(0);
                 {
                     let mut st = self.state.lock().unwrap();
-                    st.liked_ids = refill.iter().map(|t| t.id.clone()).chain(std::iter::once(first.id.clone())).collect();
+                    let ids: Vec<String> = refill.iter().map(|t| t.id.clone()).chain(std::iter::once(first.id.clone())).collect();
+                    st.set_liked_ids(ids);
                     st.played.clear();
                     st.queue = refill.into();
                     st.shuffled = true;
@@ -749,7 +861,7 @@ impl TidalPlugin {
                     }
                     {
                         let mut st = self.state.lock().unwrap();
-                        st.liked_ids = tracks.iter().map(|t| t.id.clone()).collect();
+                        st.set_liked_ids(tracks.iter().map(|t| t.id.clone()));
                     }
                     let tr = self
                         .begin_batch(tracks, true, false, None, true, false, None, true)
@@ -789,7 +901,7 @@ impl TidalPlugin {
                         let do_shuf = if res.is_liked { true } else { shuffle };
                         if res.is_liked {
                             let mut st = self.state.lock().unwrap();
-                            st.liked_ids = res.tracks.iter().map(|t| t.id.clone()).collect();
+                            st.set_liked_ids(res.tracks.iter().map(|t| t.id.clone()));
                         }
                         let tr = self.begin_batch(res.tracks, do_shuf, false, None, true, res.is_mix, None, res.is_liked).await?;
                         let mut v = json!(tr);
@@ -807,7 +919,7 @@ impl TidalPlugin {
                     let do_shuf = if res.is_liked { true } else { shuffle };
                     if res.is_liked {
                         let mut st = self.state.lock().unwrap();
-                        st.liked_ids = res.tracks.iter().map(|t| t.id.clone()).collect();
+                        st.set_liked_ids(res.tracks.iter().map(|t| t.id.clone()));
                     }
                     let tr = self.begin_batch(res.tracks, do_shuf, false, None, true, res.is_mix, None, res.is_liked).await?;
                     let mut v = json!(tr);
@@ -854,7 +966,7 @@ impl TidalPlugin {
                 }
                 {
                     let mut st = self.state.lock().unwrap();
-                    st.liked_ids = tracks.iter().map(|t| t.id.clone()).collect();
+                    st.set_liked_ids(tracks.iter().map(|t| t.id.clone()));
                 }
                 let index = args["index"].as_u64().map(|n| n as usize);
                 let do_shuffle = index.is_none() || args["shuffle"].as_bool() == Some(true);
@@ -908,7 +1020,7 @@ impl TidalPlugin {
                     let (title, tracks) = self.tidal.fetch_collection_tracks(cid).await?;
                     if is_liked {
                         let mut st = self.state.lock().unwrap();
-                        st.liked_ids = tracks.iter().map(|t| t.id.clone()).collect();
+                        st.set_liked_ids(tracks.iter().map(|t| t.id.clone()));
                         if index.is_none() {
                             shuffle = true;
                         }
@@ -936,7 +1048,7 @@ impl TidalPlugin {
                     }
                     {
                         let mut st = self.state.lock().unwrap();
-                        st.liked_ids = tracks.iter().map(|t| t.id.clone()).collect();
+                        st.set_liked_ids(tracks.iter().map(|t| t.id.clone()));
                     }
                     let do_shuffle = index.is_none() || shuffle;
                     let played = self
@@ -961,7 +1073,7 @@ impl TidalPlugin {
 
                 if res.is_liked {
                     let mut st = self.state.lock().unwrap();
-                    st.liked_ids = res.tracks.iter().map(|t| t.id.clone()).collect();
+                    st.set_liked_ids(res.tracks.iter().map(|t| t.id.clone()));
                     if index.is_none() {
                         shuffle = true;
                     }
@@ -1098,20 +1210,37 @@ impl TidalPlugin {
                 self.ok_reply(json!(played), None)
             }
             "like" => {
-                let (id, want) = {
+                let id = {
                     let st = self.state.lock().unwrap();
-                    let id = args["id"]
+                    args["id"]
                         .as_str()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
-                        .unwrap_or_else(|| st.track.id.clone());
-                    if id.is_empty() {
-                        return Err("Нет активного трека".into());
-                    }
-                    let want = args["liked"].as_bool().unwrap_or(!st.liked_ids.contains(&id));
-                    (id, want)
+                        .unwrap_or_else(|| st.track.id.clone())
                 };
+                if id.is_empty() {
+                    return Err("Нет активного трека".into());
+                }
+                let loaded = self.ensure_liked_ids().await;
+                let (already, name) = {
+                    let st = self.state.lock().unwrap();
+                    let name = if st.track.id == id && !st.track.title.is_empty() {
+                        format!("«{}»", st.track.title)
+                    } else {
+                        "этот трек".to_string()
+                    };
+                    (st.liked_ids.contains(&id), name)
+                };
+                let want = args["liked"].as_bool().unwrap_or(!already);
+                if want && already {
+                    eprintln!("tidal: like skipped, track={id} already liked");
+                    return Err(format!("лайк уже стоит — {name} уже в «Мне нравится»"));
+                }
+                if !want && !already && loaded {
+                    eprintln!("tidal: unlike skipped, track={id} not liked");
+                    return Err(format!("лайка нет — {name} не в «Мне нравится»"));
+                }
                 self.tidal.like_track(&id, want).await?;
                 {
                     let mut st = self.state.lock().unwrap();
@@ -1240,7 +1369,9 @@ impl TidalPlugin {
                 let lib = self.tidal.get_library(refresh).await?;
                 {
                     let mut st = self.state.lock().unwrap();
-                    st.liked_ids = lib.liked_ids.iter().cloned().collect();
+                    if !lib.liked_ids.is_empty() {
+                        st.set_liked_ids(lib.liked_ids.iter().cloned());
+                    }
                 }
                 self.ok_reply(
                     json!({
